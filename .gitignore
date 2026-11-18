@@ -1,0 +1,56 @@
+# ROS / colcon outputs
+/build/
+/install/
+/log/
+
+# Isaac Sim generated assets and resolved absolute paths
+/isaac_sim/generated_*/
+/isaac_sim/*_isaac_resolved.urdf
+
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Local editor / OS files
+.vscode/
+.idea/
+.DS_Store
+*~
+*.swp
+
+# Generated TF diagrams
+/frames_*.gv
+/frames_*.pdf
+
+# Local credentials
+.env
+.env.*
+!.env.example
+
+# Nested Git metadata is retained locally, not published
+.git
+
+# Isaac recordings (keep calibration samples/results and comparison reports)
+/isaac_sim/recordings/
+/isaac_sim/lrbo_eye_to_hand/recordings/
+
+# Launcher diagnostic logs
+/logs/
+
+# Real hardware RGB-D sessions and site-specific CAD models
+/real_robot/data/
+/real_robot/models/
+/real_robot/edge_tasks/
+/.local/
+/real_robot/config/
+
+# Local geometry investigation scratch output
+/isaac_sim/lrbo_eye_to_hand/comparisons/axis_fold/
+
+# New auto-generated captures/traces stay local; committed reference data remains tracked
+/isaac_sim/lrbo_eye_to_hand/captures/*.npz
+/isaac_sim/lrbo_eye_to_hand/comparisons/edge_paths/*.json
+/isaac_sim/lrbo_eye_to_hand/comparisons/executions/*.jsonl
