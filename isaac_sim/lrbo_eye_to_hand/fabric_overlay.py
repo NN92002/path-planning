@@ -59,14 +59,15 @@ def draw_path(rgb, geometry, plan, world_camera, intrinsics):
             pixels=project_world(plan[key],world_camera,intrinsics)
             cv2.polylines(overlay,[np.rint(pixels).astype(np.int32)],False,color,3,cv2.LINE_AA)
     if plan.get('axis_aimed_fold'):
-        cv2.putText(overlay,'Arc: aim tool Z at axis, then rigid rotation',(8,57),cv2.FONT_HERSHEY_SIMPLEX,.43,(40,220,80),1,cv2.LINE_AA)
+        cv2.putText(overlay,'Lift 20 mm -> aim Z -> rotate with mirrored wrist twist' if plan.get('lift_height_m',0)>0 else 'Arc: aim tool Z at axis, then rigid rotation',(8,57),cv2.FONT_HERSHEY_SIMPLEX,.43,(40,220,80),1,cv2.LINE_AA)
         for index in [plan['axis_alignment_index'],-1]:
             p=plan['fold_tcp'][index];z=plan['fold_rotations'][index,:,2]
             a,b=np.rint(project_world([p,p+.08*z],world_camera,intrinsics)).astype(int)
             cv2.arrowedLine(overlay,tuple(a),tuple(b),(40,255,100),2,cv2.LINE_AA,tipLength=.2)
         target=tuple(np.rint(project_world([plan['fold_stop_point']],world_camera,intrinsics)[0]).astype(int))
         cv2.circle(overlay,target,7,(255,60,30),2,cv2.LINE_AA)
-        cv2.putText(overlay,'STOP BEFORE TABLE',(target[0]+8,target[1]+18),cv2.FONT_HERSHEY_SIMPLEX,.43,(255,60,30),1,cv2.LINE_AA)
+        stop_label='HOLD OTHER SIDE' if plan.get('other_side_hold') else 'STOP BEFORE TABLE'
+        cv2.putText(overlay,stop_label,(target[0]+8,target[1]+18),cv2.FONT_HERSHEY_SIMPLEX,.43,(255,60,30),1,cv2.LINE_AA)
     if plan.get('tool_axis_vertical'):
         cv2.putText(overlay,'After closure: tool Z vertical down',(8,57),cv2.FONT_HERSHEY_SIMPLEX,.43,(40,220,80),1,cv2.LINE_AA)
     if 'inset_edge_world' in plan:
@@ -83,8 +84,16 @@ def draw_path(rgb, geometry, plan, world_camera, intrinsics):
     cv2.circle(overlay,start,6,(0,255,255),2,cv2.LINE_AA)
     cv2.circle(overlay,end,7,(255,0,200),2,cv2.LINE_AA)
     cv2.putText(overlay,'START',(start[0]+9,start[1]+16),cv2.FONT_HERSHEY_SIMPLEX,.45,(0,255,255),1,cv2.LINE_AA)
-    cv2.putText(overlay,'GRASP',(end[0]+9,end[1]-9),cv2.FONT_HERSHEY_SIMPLEX,.45,(255,0,200),1,cv2.LINE_AA)
+    target_label='EDGE END' if plan.get('target_source')=='edge_endpoint' else 'GRASP'
+    cv2.putText(overlay,target_label,(end[0]+9,end[1]-9),cv2.FONT_HERSHEY_SIMPLEX,.45,(255,0,200),1,cv2.LINE_AA)
+    if plan.get('insertion_m',0)>0:
+        corner=tuple(np.rint(project_world([plan['detected_cloth_corner']],world_camera,intrinsics)[0]).astype(int))
+        cv2.circle(overlay,corner,6,(255,40,40),2,cv2.LINE_AA)
+        cv2.putText(overlay,f'IN {plan["insertion_m"]*1000:.0f} mm / ALONG {plan.get("along_edge_offset_m",0)*1000:.0f} mm',(end[0]+9,end[1]+24),cv2.FONT_HERSHEY_SIMPLEX,.43,(255,0,200),1,cv2.LINE_AA)
     cv2.rectangle(overlay,(0,overlay.shape[0]-27),(overlay.shape[1]-1,overlay.shape[0]-1),(25,25,25),-1)
     cv2.putText(overlay,'PREVIEW: cyan=slide | orange=TCP | blue=closure',
                 (8,overlay.shape[0]-9),cv2.FONT_HERSHEY_SIMPLEX,.43,(240,240,240),1,cv2.LINE_AA)
+    if 'short_edge_length_m' in plan:
+        cv2.putText(overlay,f'Observed edge: {plan["short_edge_length_m"]*100:.1f} cm',
+                    (8,overlay.shape[0]-36),cv2.FONT_HERSHEY_SIMPLEX,.43,(255,210,0),1,cv2.LINE_AA)
     return overlay

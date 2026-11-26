@@ -748,22 +748,21 @@
   </link>
   <link name="robotiq_left_inner_finger_pad">
     <visual>
-      <origin rpy="0 0 0" xyz="0 0 0"/>
+
+      <origin rpy="0 0 0" xyz="-0.017267157 -0.042565402 -0.007962588" />
       <geometry>
-        <box size="0.027 0.065 0.0075"/>
+        <mesh filename="meshes/griper-base.STL" scale="0.001 0.001 0.001" />
       </geometry>
       <material name="">
-        <color rgba="0.9 0.9 0.9 1"/>
+        <color rgba="0.9 0.9 0.9 1" />
       </material>
     </visual>
     <collision>
-      <origin rpy="0 0 0" xyz="0 0 0"/>
+
+      <origin rpy="0 0 0" xyz="-0.017267157 -0.042565402 -0.007962588" />
       <geometry>
-        <box size="0.03 0.07 0.0075"/>
+        <mesh filename="meshes/griper-base.STL" scale="0.001 0.001 0.001" />
       </geometry>
-      <material name="">
-        <color rgba="0.9 0.0 0.0 1"/>
-      </material>
     </collision>
   </link>
   <link name="robotiq_left_inner_knuckle">
@@ -856,22 +855,21 @@
   </link>
   <link name="robotiq_right_inner_finger_pad">
     <visual>
-      <origin rpy="0 0 0" xyz="0 0 0"/>
+
+      <origin rpy="0 0 0" xyz="-0.017267157 -0.042565402 -0.007962588" />
       <geometry>
-        <box size="0.027 0.065 0.0075"/>
+        <mesh filename="meshes/griper-base.STL" scale="0.001 0.001 0.001" />
       </geometry>
       <material name="">
-        <color rgba="0.9 0.9 0.9 1"/>
+        <color rgba="0.9 0.9 0.9 1" />
       </material>
     </visual>
     <collision>
-      <origin rpy="0 0 0" xyz="0 0 0"/>
+
+      <origin rpy="0 0 0" xyz="-0.017267157 -0.042565402 -0.007962588" />
       <geometry>
-        <box size="0.03 0.07 0.0075"/>
+        <mesh filename="meshes/griper-base.STL" scale="0.001 0.001 0.001" />
       </geometry>
-      <material name="">
-        <color rgba="0.9 0.0 0.0 1"/>
-      </material>
     </collision>
   </link>
   <link name="robotiq_right_inner_knuckle">

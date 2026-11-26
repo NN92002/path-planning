@@ -3035,6 +3035,12 @@ def import_ur5e():
     )
 
 
+    # Resolve repository-local custom finger meshes beside the source URDF.
+    def resolve_mesh(match):
+        name=match.group(1)
+        return 'filename="'+(str((source_urdf.parent/name).resolve()) if not Path(name).is_absolute() else name)+'"'
+    urdf_text=re.sub(r'filename="([^"]+)"',resolve_mesh,urdf_text)
+
     # IMPORTANT: Isaac Sim 6.1 uses a different mimic pipeline.  For this
 
 
@@ -5573,8 +5579,9 @@ def main():
 
 
             try:
-                depth = camera.get_depth()
-                rgba = camera.get_rgba()
+                suspended=getattr(eye_to_hand,'camera_reads_suspended',False)
+                depth = None if suspended else camera.get_depth()
+                rgba = None if suspended else camera.get_rgba()
                 heatmap_bgr = None
 
                 if depth is not None:
@@ -5587,7 +5594,7 @@ def main():
                     recorder.write_frame(rgba, depth, heatmap_bgr)
 
                 # Log RGB/depth statistics about every 10 seconds.
-                if frame_counter % 300 == 0:
+                if frame_counter % 300 == 0 and not suspended:
                     if rgba is not None:
                         carb.log_info(f"D435 RGB: {np.asarray(rgba).shape}")
                     else:
@@ -5609,7 +5616,7 @@ def main():
             except Exception as error:
 
 
-                if frame_counter % 300 == 0:
+                if frame_counter % 300 == 0 and not suspended:
 
 
                     carb.log_warn(

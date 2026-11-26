@@ -235,14 +235,17 @@ class URDFModel:
             visual = self.links[name].find('visual')
             box = visual.find('geometry/box')
             if box is None:
-                raise ValueError('Finger pad box missing; explicitly configure the tip offset')
-            size = np.fromstring(box.get('size'), sep=' ')
-            visual_pose = self.origin(visual)
-            axis_pad = (tcp_pad @ visual_pose)[:3, :3].T @ axis
-            distal_axis = int(np.argmax(np.abs(axis_pad)))
-            local = np.zeros(3)
-            local[distal_axis] = np.sign(axis_pad[distal_axis]) * size[distal_axis] / 2
-            local = transform_points(visual_pose, local)
+                vertices=dict(self.collision_vertices())[name]
+                projection=vertices@(tcp_pad[:3,:3].T@axis)
+                local=vertices[projection>=projection.max()-1e-7].mean(axis=0)
+            else:
+                size = np.fromstring(box.get('size'), sep=' ')
+                visual_pose = self.origin(visual)
+                axis_pad = (tcp_pad @ visual_pose)[:3, :3].T @ axis
+                distal_axis = int(np.argmax(np.abs(axis_pad)))
+                local = np.zeros(3)
+                local[distal_axis] = np.sign(axis_pad[distal_axis]) * size[distal_axis] / 2
+                local = transform_points(visual_pose, local)
             local_points[name] = local
             points.append(transform_points(tcp_pad, local))
         return np.mean(points, axis=0), axis, roll, local_points

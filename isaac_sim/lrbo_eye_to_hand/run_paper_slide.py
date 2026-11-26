@@ -1,22 +1,24 @@
 """Isaac UR5e paper sliding grasp. Reuses host scene and calibration UI."""
 import numpy as np
 import cv2
+import os
 import run_lrbo_cube_edge as host
 from edge_tip_path import URDFModel, SlowEdgeExecutor, quaternion, transform_points, PAD_FRAMES, unit
 from paper_slide import detect_paper, pixels_on_table, contact_path, support
 from continuous_ik import solve_pose
 from motion_completion import upright_mirror_settled
 from contact_tracking import measured_pad_contact, measured_gripper_clearance
+from point_control import point_reached
 
 
 class PaperExecutor(SlowEdgeExecutor):
-    def _checked_target(self, previous, target, plan, geometry, lower, upper):
+    def _checked_target(self, previous, target, plan, geometry, lower, upper, contact_tolerance=.0005, compliant_gripper=False):
         count=len(self.arm_indices)
         if np.any(target[:count]<lower) or np.any(target[:count]>upper):
             raise ValueError('Joint limit violation')
         names=list(self.scene.ROBOTIQ_JOINT_MULTIPLIERS)
         table=self.scene.TABLE_HEIGHT+self.scene.TABLE_THICKNESS
-        for blend in (.25,.5,.75,1.):
+        for blend in ((1.,) if np.array_equal(previous,target) else (.25,.5,.75,1.)):
             sample=previous+blend*(target-previous)
             values=dict(zip(self.solver.get_joint_names(),sample[:count]))
             values.update(zip(names,sample[count:]))
@@ -24,19 +26,25 @@ class PaperExecutor(SlowEdgeExecutor):
                 if link in ('world','base','base_link','base_link_inertia'):continue
                 points=transform_points(plan['world_base']@self.model.pose(link,values),vertices)
                 on_table=np.all(abs(points[:,:2]-self.scene.WORKSPACE_CENTER[:2])<=np.array([self.scene.TABLE_WIDTH,self.scene.TABLE_DEPTH])/2,axis=1)
-                tolerance=.0005 if link==plan['pad'] else 0.
-                if np.any(on_table & (points[:,2]<table-tolerance)):
+                contact_link=link==plan['pad'] or (contact_tolerance>.001 and link in PAD_FRAMES)
+                contact_link=contact_link or (compliant_gripper and link.startswith('robotiq_'))
+                tolerance=contact_tolerance if contact_link else 0.
+                surface=getattr(self.scene,'fabric_surface',None)
+                heights=surface.height_xy(points[:,:2]) if surface is not None else table
+                if np.any(on_table & (points[:,2]<heights-tolerance)):
                     raise ValueError(f'{link} penetrates table')
 
     def preflight(self,plan):
         if self.active: raise ValueError('Already moving')
         q=self._solver()
         self.plan=plan
+        self.point_control=bool(plan.get('force_guided',False))
         ratios=np.array(list(self.scene.ROBOTIQ_JOINT_MULTIPLIERS.values()))
         fingers=self._joints()[self.gripper_indices]
         if np.max(abs(fingers))>.025: raise ValueError('Gripper must be open before planning')
         lower,upper=self.solver.get_cspace_position_limits()
         geometry=self.model.collision_vertices()
+        self.checked_geometry=geometry;self.checked_lower=lower;self.checked_upper=upper
         initial=np.r_[q,fingers]
         rotation=plan['rotation']
         from edge_tip_path import linear_path
@@ -48,7 +56,7 @@ class PaperExecutor(SlowEdgeExecutor):
         for shoulder,elbow,wrist in ((-90,90,-90),(-60,100,-130),(-120,120,-90)):
             seed=q.copy();seed[1:4]=np.radians([shoulder,elbow,wrist]);seeds.append(seed)
         fk=lambda angles:self.solver.compute_forward_kinematics('tool0',angles)
-        for height in (.10,.18,.26):
+        for height in ((.03,.10,.18,.26) if self.point_control else (.10,.18,.26)):
             pre=plan['tcp'][0]+[0,0,height]
             for seed_index,seed in enumerate(seeds):
                 try:
@@ -86,13 +94,16 @@ class PaperExecutor(SlowEdgeExecutor):
                     for previous,target in zip(samples[:-1],samples[1:]):
                         tcp,_=self.solver.compute_forward_kinematics('tool0',target[:len(q)])
                         delta=max(abs(target-previous))
-                        duration=max(.1,1.875*delta/self.settings.JOINT_SPEED_RAD_S,
-                                     np.sqrt(5.78*delta/self.settings.JOINT_ACCEL_RAD_S2),
-                                     1.875*np.linalg.norm(tcp-last_tcp)/self.settings.TIP_SPEED_M_S)
+                        if self.point_control:
+                            duration=1.  # Point index only; never used as a time/speed schedule.
+                        else:
+                            duration=max(.1,1.875*delta/self.settings.JOINT_SPEED_RAD_S,
+                                         np.sqrt(5.78*delta/self.settings.JOINT_ACCEL_RAD_S2),
+                                         1.875*np.linalg.norm(tcp-last_tcp)/self.settings.TIP_SPEED_M_S)
                         times.append(times[-1]+duration);tcp_path.append(tcp);last_tcp=tcp
                     self.samples=np.array(samples);self.times=np.array(times);self.phases=phases
                     plan['approach_tcp']=np.array(tcp_path[:n])
-                    print(f'Preflight passed: height={height:.2f}m seed={seed_index}; {len(samples)} samples; {times[-1]:.1f}s',flush=True)
+                    print(f'Preflight passed: height={height:.2f}m seed={seed_index}; {len(samples)} samples; '+('native point commands; drive default velocities' if self.point_control else f'{times[-1]:.1f}s'),flush=True)
                     return
                 except ValueError as error:
                     errors.append(f'height={height:.2f}, seed={seed_index}: {error}')
@@ -120,56 +131,125 @@ class PaperExecutor(SlowEdgeExecutor):
         kds[self.arm_indices]=self.settings.PATH_ARM_DAMPING
         controller.set_gains(kps=kps,kds=kds,save_to_usd=False)
         self.last_time=float(self.world.current_time);self.elapsed=0.
+        self.point_index=1;self.point_started=float(self.world.current_time)
+        self.run_started=self.point_started
         self.active=True
+        self._cloth_hold_started=None
+        self._cloth_close_started=None;self._cloth_was_held=False;self._cloth_loss_since=None
+        self.cloth_grasp=None;self.cloth_pinched=False
+        self._holding_friction=False
+        if getattr(self.scene,'fabric_cloth',None) is not None:
+            from cloth_grasp import ClothGraspMonitor
+            from reference_gripper import set_holding_friction
+            set_holding_friction(self.stage,False)
+            self.cloth_grasp=ClothGraspMonitor(self.model,PAD_FRAMES,self.scene.fabric_cloth.grasp_points())
         self._last_phase = None
         self.status('Executing validated approach, short-side slide, closure and inset-axis fold')
+
+    def _point_reached(self,actual,target):
+        main=list(self.scene.ROBOTIQ_JOINT_MULTIPLIERS).index('robotiq_finger_joint')
+        if getattr(self,'cloth_pinched',False) and target[len(self.arm_indices)+main]>=.65:
+            # A real pinch can block the final empty-gripper angle. Preserve
+            # arm/TCP convergence, but do not squeeze through the material.
+            target=np.asarray(target).copy();target[len(self.arm_indices):]=actual[len(self.arm_indices):]
+        reached=point_reached(actual,target,len(self.arm_indices),main,
+                              lambda q:self.solver.compute_forward_kinematics('tool0',q))
+        final_closure=(getattr(self,'cloth_grasp',None) is not None and
+                       self.phases[self.point_index]=='contact closure' and
+                       (self.point_index+1>=len(self.phases) or self.phases[self.point_index+1]!='contact closure'))
+        if reached and final_closure:
+            now=float(self.world.current_time)
+            if self._cloth_close_started is None:self._cloth_close_started=now
+            if now-self._cloth_close_started<.25:return False
+            if not self.cloth_pinched:raise ValueError('Gripper closed without a physical cloth pinch')
+        return reached
 
     def tick(self):
         if not self.active: return
         try:
             now = float(self.world.current_time)
             if now < self.last_time: raise ValueError('Simulation reset')
-            self.elapsed += now-self.last_time; self.last_time = now
+            self.elapsed = float(self.times[self.point_index]) if self.point_control else self.elapsed+now-self.last_time
+            self.last_time = now
             if not np.allclose(self._matrix(self.base_path), self.plan['world_base'], atol=1e-5):
                 raise ValueError('Base moved')
             if not np.allclose(self._matrix('/GreenCube'), self.plan['paper_pose'], atol=1e-5):
                 raise ValueError('Paper moved; detect again')
-            i = min(len(self.times)-2, max(0, np.searchsorted(self.times, self.elapsed)-1))
+            i = self.point_index-1 if self.point_control else min(len(self.times)-2, max(0, np.searchsorted(self.times, self.elapsed)-1))
             phase = self.phases[i+1]
+            if os.environ.get('FABRIC_TEST_PROGRESS')=='1' and now-getattr(self,'_progress_time',-10.)>=1.:
+                self._progress_time=now
+                print(f'Motion progress: t={now:.2f}; point={self.point_index}; phase={phase}',flush=True)
             if phase != self._last_phase:
-                self.status(f'Moving: {phase}; simulation {self.elapsed:.1f}/{self.times[-1]:.1f}s')
+                self.status(f'Moving: {phase}; native point {self.point_index}/{len(self.samples)-1}' if self.point_control else f'Moving: {phase}; simulation {self.elapsed:.1f}/{self.times[-1]:.1f}s')
                 self._last_phase = phase
-            f = np.clip((self.elapsed-self.times[i])/(self.times[i+1]-self.times[i]), 0, 1)
-            f = 10*f**3-15*f**4+6*f**5
-            target = self.samples[i]+f*(self.samples[i+1]-self.samples[i])
+            if self.point_control:
+                target=self.samples[self.point_index]
+            else:
+                f=np.clip((self.elapsed-self.times[i])/(self.times[i+1]-self.times[i]),0,1)
+                f=10*f**3-15*f**4+6*f**5
+                target=self.samples[i]+f*(self.samples[i+1]-self.samples[i])
             indices = np.r_[self.arm_indices, self.gripper_indices]
             all_actual=self._joints()
             actual = all_actual[indices]
-            if max(abs(actual-target)) > .15:
+            if getattr(self,'cloth_grasp',None) is not None:
+                values=dict(zip(self.robot.dof_names,all_actual))
+                base=self.plan['world_base']
+                pad_world={name:base@self.model.pose(name,values) for name in PAD_FRAMES}
+                main=list(self.scene.ROBOTIQ_JOINT_MULTIPLIERS).index('robotiq_finger_joint')
+                if not self._holding_friction and actual[len(self.arm_indices)+main]>=.55:
+                    from reference_gripper import set_holding_friction
+                    set_holding_friction(self.stage,True);self._holding_friction=True
+                self.cloth_pinched=self.cloth_grasp.update(self.scene.fabric_cloth.grasp_points(),pad_world,
+                    self._matrix(self.tool_path),actual[len(self.arm_indices)+main]>=.55,capture=phase=='contact closure')
+                if os.environ.get('FABRIC_TEST_CLOTH_TRACE') and now-getattr(self,'_cloth_trace_time',-10.)>=.1:
+                    import json
+                    self._cloth_trace_time=now
+                    with open(os.environ['FABRIC_TEST_CLOTH_TRACE'],'a') as stream:
+                        stream.write(json.dumps(dict(time_s=now,phase=phase,main_angle=float(actual[len(self.arm_indices)+main]),**getattr(self.cloth_grasp,'metrics',{})))+'\n')
+                if phase in ('lift before reference rotation','aim reference after lift','arc to aim reference','upright at corner','mirror transfer','rigid reference rotation') and self.cloth_grasp.ids is None:
+                    raise ValueError('Physical cloth grasp failed: no cloth material pinched between both pads')
+                if phase!='contact closure' and self.cloth_grasp.verified:self._cloth_was_held=True
+                if self._cloth_was_held and not self.cloth_pinched:
+                    if self._cloth_loss_since is None:self._cloth_loss_since=now
+                    if now-self._cloth_loss_since>.2:
+                        raise ValueError(f'Physical cloth slipped out of the gripper: {self.cloth_grasp.metrics}')
+                else:self._cloth_loss_since=None
+            tracking_limit=max(.15,max(abs(self.samples[self.point_index]-self.samples[self.point_index-1]))+.05) if self.point_control else .15
+            if max(abs(actual-target)) > tracking_limit:
                 worst=int(np.argmax(abs(actual-target)))
                 name=list(self.robot.dof_names)[indices[worst]]
                 raise ValueError(f'Tracking error: {name} {np.degrees(actual[worst]-target[worst]):.2f} deg at {self.elapsed:.3f}s during {phase}')
+            if self.point_control and phase=='joint approach':
+                self._checked_target(actual,actual,self.plan,self.checked_geometry,self.checked_lower,self.checked_upper,contact_tolerance=.001)
             # Compare commanded and measured support heights, including closure.
             ratios = self.scene.ROBOTIQ_JOINT_MULTIPLIERS
             main_index = list(ratios).index('robotiq_finger_joint')
             expected_tcp, expected_rotation = self.solver.compute_forward_kinematics('tool0', target[:len(self.arm_indices)])
             _, expected_offset = support(self.model, ratios, target[len(self.arm_indices)+main_index],
-                                          expected_rotation, self.plan['pad'])
+                                          expected_rotation, self.plan['pad'],front_direction=self.plan.get('support_direction'))
             expected_height = (expected_tcp+expected_rotation@expected_offset)[2]
             table = self.scene.TABLE_HEIGHT+self.scene.TABLE_THICKNESS
-            if phase in ('lower to slide','short-side slide','contact closure','upright at corner','mirror transfer','arc to aim reference') and expected_height < table+.002:
-                contact=measured_pad_contact(self.model,list(self.robot.dof_names),all_actual,
-                                             self.plan['world_base'],self.plan['pad'])
-                height=contact[2]
-                error_mm=float((height-table)*1000)
+            surface=getattr(self.scene,'fabric_surface',None)
+            if surface is not None:
+                full_target=all_actual.copy();full_target[indices]=target
+                expected_clearance=measured_gripper_clearance(self.model,list(self.robot.dof_names),full_target,self.plan['world_base'],table,surface)
+            else:expected_clearance=expected_height-table
+            if phase in ('lower to slide','short-side slide','contact closure','upright at corner','mirror transfer','arc to aim reference','lift before reference rotation') and expected_clearance<.002:
+                if surface is not None:
+                    clearance=measured_gripper_clearance(self.model,list(self.robot.dof_names),all_actual,self.plan['world_base'],table,surface)
+                else:
+                    contact=measured_pad_contact(self.model,list(self.robot.dof_names),all_actual,self.plan['world_base'],self.plan['pad'])
+                    clearance=contact[2]-table
+                error_mm=float(clearance*1000)
                 self._contact_min_error=min(self._contact_min_error,error_mm)
                 self._contact_max_error=max(self._contact_max_error,error_mm)
                 self._contact_count+=1
-                if height < table-.001 or height > table+.003:
-                    raise ValueError(f'Contact height error (all-joint FK): {error_mm:.2f} mm during {phase}; expected={(expected_height-table)*1000:.2f} mm; joints_deg={np.degrees(actual-target).round(3).tolist()}')
+                if clearance<-.001 or clearance>.003:
+                    raise ValueError(f'Contact height error (all-joint FK): {error_mm:.2f} mm during {phase}; expected={expected_clearance*1000:.2f} mm')
             if phase == 'rigid reference rotation' and self.plan.get('axis_aimed_fold'):
                 clearance=measured_gripper_clearance(self.model,list(self.robot.dof_names),all_actual,
-                                                     self.plan['world_base'],table)
+                                                     self.plan['world_base'],table,surface)
                 measured=self._matrix(self.tool_path)
                 axis=unit(self.plan['fold_axis'][1]-self.plan['fold_axis'][0])
                 toward=self.plan['fold_axis'][0]-measured[:3,3]
@@ -184,7 +264,8 @@ class PaperExecutor(SlowEdgeExecutor):
                 error=np.arccos(np.clip(measured[:3,2]@np.array([0.,0.,-1.]),-1.,1.))
                 if error>np.radians(2.):raise ValueError(f'Tool Z departed vertical by {np.degrees(error):.2f} deg')
             self._apply(target, indices)
-            if self.elapsed > self.times[-1]:
+            if self.point_control and now-self.point_started>10.:raise ValueError(f'Point {self.point_index} did not converge within 10 s')
+            if self.elapsed > self.times[-1] or (self.point_control and self.point_index==len(self.samples)-1):
                 desired_p,desired_r=self.solver.compute_forward_kinematics('tool0',self.samples[-1][:len(self.arm_indices)])
                 measured=self._matrix(self.tool_path)
                 position_error=float(np.linalg.norm(measured[:3,3]-desired_p))
@@ -195,8 +276,15 @@ class PaperExecutor(SlowEdgeExecutor):
                 ready=(upright_mirror_settled(arm_error,finger_error,position_error,angular_error,main_angle)
                        if self.plan.get('tool_axis_vertical') or self.plan.get('axis_aimed_fold') else max(abs(actual-target)) < .015)
                 if ready:
+                    if self.cloth_grasp is not None and not self.cloth_grasp.verified:
+                        raise ValueError(f'Physical cloth grasp failed: no retained cloth nodes lifted at least 3 mm; {self.cloth_grasp.metrics}')
+                    if self.cloth_grasp is not None:
+                        if self._cloth_hold_started is None:self._cloth_hold_started=now
+                        if now-self._cloth_hold_started<.5:return
                     self.active = False
-                    if self.plan.get('axis_aimed_fold'):
+                    if self.plan.get('other_side_hold'):
+                        message=f'Completed; holding cloth on the other side of the reference axis. Arc={self.plan["fold_angle_deg"]:.2f} deg; no mirror placement.'
+                    elif self.plan.get('axis_aimed_fold'):
                         message=f'Completed; holding before table contact. Arc={self.plan["fold_angle_deg"]:.2f} deg; planned gripper clearance={self.plan["fold_clearance_m"]*1000:.1f} mm.'
                     elif 'mirror_target' in self.plan:
                         message=('Completed; holding mirror target (+60 mm inward), tool Z vertical.'
@@ -206,10 +294,15 @@ class PaperExecutor(SlowEdgeExecutor):
                         message='Completed; holding inward fold pose.'
                     else:
                         message='Completed; holding closed grasp at table. No lift requested.'
+                    if self.cloth_grasp is not None:
+                        message+=f' Physical cloth held: {self.cloth_grasp.metrics["retained"]} retained material points; lift >= 3 mm.'
+                    print(f'Motion duration: {now-self.run_started:.3f}s; native_points={self.point_control}',flush=True)
                     print(f'Contact trace: {self._contact_count} samples; min={self._contact_min_error:.3f} mm max={self._contact_max_error:.3f} mm',flush=True)
                     self.status(message+f' TCP error={position_error*1000:.3f} mm; orientation={np.degrees(angular_error):.3f} deg; gripper main={main_angle/.7*100:.1f}%.')
                 elif self.elapsed > self.times[-1]+5:
                     raise ValueError(f'Settling timeout: TCP error {position_error*1000:.3f} mm, orientation {np.degrees(angular_error):.3f} deg; joint errors deg={np.degrees(actual-target).round(3).tolist()}')
+            elif self.point_control and self._point_reached(actual,target):
+                self.point_index+=1;self.point_started=now
         except Exception as error:
             self.stop(str(error))
 
@@ -299,7 +392,7 @@ class PaperDetector(host.CubeEdgeDetector):
         self.executor = PaperExecutor(scene, self.stage, self.robot, self.world, self.robot_base_path,
                                       self.tool_path, model, host, self._set_path_status)
         self.path_plan = plan
-        self._set_path_status(f'Paper preview: outside normal -> corner, 45 degrees, contact pad={plan["pad"]}. OPEN then EXECUTE PATH.')
+        self._set_path_status(f'Path preview: outside normal -> corner, {plan.get("approach_angle_deg",45.):g} degrees, contact pad={plan["pad"]}. OPEN then EXECUTE PATH.')
 
 
 if __name__ == '__main__':

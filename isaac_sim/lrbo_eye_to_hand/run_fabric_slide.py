@@ -11,7 +11,7 @@ from run_paper_slide import PaperDetector, PaperExecutor, spawn_paper, host
 from paper_slide import pixels_on_table, contact_at_target
 from edge_tip_path import tool_orientation, unit
 from fabric_target import select_target
-from fabric_short_edge import short_edge_targets, inward_offset_segment
+from fabric_short_edge import short_edge_targets, inward_offset_segment, corner_tool_z_twist, offset_grasp_target
 from fabric_models import discover_models
 from fabric_overlay import draw_vectors, draw_path
 from fabric_fold import append_axis_aimed_fold
@@ -31,10 +31,11 @@ class FabricDetector(PaperDetector):
         self.inference_model = None
         self.use_scene_pose = True
         self._autopreview_started = False
+        self.motion_recording = None
 
     def create_control_window(self):
         ui = host.lrbo.SCENE.ui
-        self._control_window = ui.Window("Fabric sliding grasp", width=650, height=500, position_x=20, position_y=100)
+        self._control_window = ui.Window("Fabric sliding grasp", width=650, height=550, position_x=20, position_y=100)
         with self._control_window.frame:
             with ui.VStack(spacing=8, height=0):
                 with ui.HStack(height=25):
@@ -66,6 +67,7 @@ class FabricDetector(PaperDetector):
                     ui.Button("1. Enable vision", clicked_fn=self.request_detection)
                     ui.Button("2. Generate path", clicked_fn=self.request_preview)
                     ui.Button("3. Execute motion", clicked_fn=self.request_execution)
+                self.force_status=ui.Label("Wrist force: idle | contact gate > 1 N | band 1-2 N | target 1.5 N",height=30,word_wrap=True)
                 ui.Button("STOP", height=32, clicked_fn=self.request_stop)
                 self._path_status = ui.Label("Select saved calibration, then Enable vision.", height=70, word_wrap=True)
         self.load_folder()
@@ -225,6 +227,7 @@ class FabricDetector(PaperDetector):
         super().request_execution()
 
     def update_detection(self, rgba, show_window=True):
+        if getattr(self,'camera_reads_suspended',False): return
         if self.worker is not None or (self._frozen and not self._detect_requested): return
         frame = self.camera.get_current_frame()
         rgb = frame.get('rgb')
@@ -233,6 +236,12 @@ class FabricDetector(PaperDetector):
         if rgb.ndim != 3 or rgb.size == 0: return
         self.rgb_frame = rgb[..., :3].astype(np.uint8).copy()
         if self._detect_requested:
+            cloth=getattr(host.lrbo.SCENE,'fabric_cloth',None)
+            if cloth is not None and not cloth.ready:
+                if time.monotonic()-getattr(self,'_last_settling_status',0)>1:
+                    self._last_settling_status=time.monotonic()
+                    self._set_path_status('Vision waiting for cloth to settle; capture will start automatically')
+                return
             self._detect_requested = False
             self._frozen = True
             self.target_edge = None
@@ -245,6 +254,8 @@ class FabricDetector(PaperDetector):
                 depth = np.where(np.isfinite(depth) & (depth > 0), depth, 0).astype(np.float32)
                 if not np.any(depth > 0): raise ValueError('No valid depth pixels')
                 scene = host.lrbo.SCENE
+                self.captured_depth=depth.copy()
+                if cloth is not None:self.captured_cloth_points=cloth.snapshot()
                 self.captured_intrinsics = self.camera.get_intrinsics_matrix().copy()
                 self.captured_world_base = scene.get_prim_world_matrix(self.stage, self.robot_base_path).copy()
                 p, q = self.camera.get_world_pose(camera_axes='ros')
@@ -277,6 +288,8 @@ class FabricDetector(PaperDetector):
             self._show_image(host.RGB_WINDOW_NAME, cv2.cvtColor(self.rgb_frame, cv2.COLOR_RGB2RGBA))
 
     def close(self):
+        if self.motion_recording is not None:
+            self.motion_recording.stop(self.world.current_time, "application closed")
         if self.folder_picker is not None: self.folder_picker.hide()
         if self.worker is not None:
             self.worker.terminate()
@@ -289,6 +302,42 @@ class FabricDetector(PaperDetector):
         super().close()
 
     def process_commands(self):
+        # Prepare the separate review camera before starting any robot motion.
+        if self._execute_requested and self.motion_recording is None:
+            try:
+                from motion_recording import MotionRecording
+                self.motion_recording=MotionRecording(self.camera,self.stage,host.lrbo.WORKSPACE_ROOT)
+            except Exception as error:
+                self._execute_requested=False
+                self._set_path_status(f'Recording setup failed: {error}')
+        try:
+            self._process_fabric_commands()
+        finally:
+            recording=self.motion_recording
+            if recording is not None:
+                active=self.executor is not None and self.executor.active
+                try:
+                    if active and recording.writer is None:recording.start(self.world.current_time)
+                    if recording.writer is not None:
+                        recording.tick(self.world.current_time)
+                        if not active:recording.stop(self.world.current_time,self._path_status.text)
+                except Exception as error:
+                    if active:self.executor.stop(f'Recording error: {error}')
+                    try:recording.stop(self.world.current_time,f'recording error: {error}')
+                    except Exception:pass
+                    self._set_path_status(f'Recording error: {error}')
+
+    def _process_fabric_commands(self):
+        cloth=getattr(host.lrbo.SCENE,'fabric_cloth',None)
+        if cloth is not None:
+            try:cloth.poll(float(self.world.current_time))
+            except Exception as error:
+                if self.executor is not None and self.executor.active:self.executor.stop(f'Cloth physics error: {error}')
+                self._execute_requested=False
+                if cloth.last_error!=str(error):
+                    self._set_path_status(f'Cloth physics error: {error}')
+                    cloth.last_error=str(error)
+                return
         if os.environ.get('FABRIC_AUTOPREVIEW') == '1' and not self._autopreview_started and self.world is not None and self.world.current_time > 2.:
             self._autopreview_started = True
             self.request_detection()
@@ -328,6 +377,11 @@ class FabricDetector(PaperDetector):
     def build_path_preview(self):
         self._invalidate_path()
         super().build_path_preview()
+        from force_executor import ForcePaperExecutor
+        previous=self.executor
+        previous.close()
+        self.executor=ForcePaperExecutor(previous.scene,self.stage,self.robot,self.world,self.robot_base_path,
+                                        self.tool_path,previous.model,host,self._set_path_status,camera=self.camera,detector=self)
         plan = self.path_plan
         world_camera = plan['world_base'] @ plan['base_camera']
         overlay = draw_path(self.rgb_frame, self.fabric_geometry, plan, world_camera, self.captured_intrinsics)
@@ -378,45 +432,82 @@ class FabricDetector(PaperDetector):
             curve.CreatePointsAttr([Gf.Vec3f(*map(float,p)) for p in points])
             curve.CreateWidthsAttr([.003]);curve.SetWidthsInterpolation('constant')
             curve.CreateDisplayColorAttr([Gf.Vec3f(1,1,0)])
-        self._set_path_status('IK VALIDATED PREVIEW: yellow=approach; cyan=perpendicular to SHORT edge; purple=inset axis; pink=arc to aim tool Z, then rigid rotation; stops before table contact. Execute motion to move.')
+        self._set_path_status(f'IK VALIDATED PREVIEW: observed edge {plan["short_edge_length_m"]*100:.1f} cm; target={plan["target_source"]}; 35 degree approach; slide at 1-2 N; close then lift 20 mm; aim at axis; rotate across axis to 120 degrees with local tool Z twist {plan["fold_tool_z_twist_deg"][-1]:+.1f} degrees and HOLD. Execute motion to move.')
         if os.environ.get('FABRIC_TEST_EXECUTE') == '1': self.request_execution()
 
     def make_contact_plan(self, model, world_camera, table):
         if self.fabric_geometry is None: raise ValueError('Run fabric inference first')
         scene=host.lrbo.SCENE
+        from workspace_surface import pixels_on_surface,fit_contact_plan
+        surface=getattr(scene,'fabric_surface',None)
+        cloth=getattr(scene,'fabric_cloth',None)
+        if cloth is not None:
+            from cloth_perception import pixels_on_cloth
+            project=lambda pixels:pixels_on_cloth(pixels,self.captured_depth,self.captured_intrinsics,world_camera,surface)
+            edge_project=lambda pixels:pixels_on_cloth(pixels,self.captured_depth,self.captured_intrinsics,
+                                                       world_camera,surface,radius=2,minimum_gap=-.002)
+        else:
+            project=lambda pixels:pixels_on_surface(pixels,self.captured_intrinsics,world_camera,surface) if surface is not None else pixels_on_table(pixels,self.captured_intrinsics,world_camera,table+.0005)
+            edge_project=project
         candidates=short_edge_targets(self.fabric_geometry,self.captured_intrinsics,world_camera,
-                                      table+.0005,self.captured_world_base[:2,3])
+                                      table+.0005,self.captured_world_base[:2,3],projector=project,edge_projector=edge_project)
+        print(f'Observed boundary lengths (m): {candidates[0]["observed_edge_lengths_m"]}; shortest band only; long-edge fallback disabled',flush=True)
         _,axis,roll,_=model.closed_tip(scene.ROBOTIQ_JOINT_MULTIPLIERS)
         errors=[]
         for candidate_index,candidate in enumerate(candidates):
-            points=pixels_on_table(candidate['pixels'],self.captured_intrinsics,world_camera,table+.0005)
-            edge=unit(points[1]-points[0]);inward=unit(points[2]-points[0])
-            rotation,_,_=tool_orientation(edge,[0,0,1],axis,roll,45.,toward=inward)
-            direction=unit(np.cross([0,0,1],edge))
-            if direction@inward<0:direction*=-1
-            plan=contact_at_target(model,scene.ROBOTIQ_JOINT_MULTIPLIERS,points[0],rotation,direction,table)
-            plan['selected_edge_world']=candidate['world_edge'].copy()
-            plan['inset_edge_world']=inward_offset_segment(candidate['world_edge'],direction,.03)
-            plan['inset_distance_m']=.03
-            append_axis_aimed_fold(plan,model,scene.ROBOTIQ_JOINT_MULTIPLIERS)
-            plan.update(world_base=self.captured_world_base.copy(),paper_pose=self.captured_cube_world.copy())
-            checker=PaperExecutor(scene,self.stage,self.robot,self.world,self.robot_base_path,
-                                  self.tool_path,model,host,self._set_path_status)
+            checker=None
             try:
+                points=project(candidate['pixels'])
+                edge=candidate['world_edge'][1]-candidate['world_edge'][0];edge[2]=0.;edge=unit(edge)
+                inward=points[2]-points[0];inward[2]=0.;inward=unit(inward)
+                rotation,_,_=tool_orientation(edge,[0,0,1],axis,roll,35.,toward=inward)
+                direction=unit(np.cross([0,0,1],edge))
+                if direction@inward<0:direction*=-1
+                # The cloth can deform during insertion; its resting shape is
+                # not a rigid obstacle or a required free gap below the pad.
+                insertion=.003 if cloth is not None else 0.
+                along_insertion=.003 if cloth is not None else 0.
+                target,along_direction=offset_grasp_target(candidate['world_edge'],points[0],direction,insertion,along_insertion)
+                plan=contact_at_target(model,scene.ROBOTIQ_JOINT_MULTIPLIERS,target,rotation,direction,table,
+                                       outside_distance=.02+insertion,front_direction=direction)
+                if surface is not None:fit_contact_plan(plan,model,scene.ROBOTIQ_JOINT_MULTIPLIERS,surface)
+                plan['insertion_m']=insertion
+                plan['along_edge_offset_m']=along_insertion
+                plan['along_edge_direction']=along_direction.copy()
+                plan['detected_cloth_corner']=points[0].copy()
+                plan['approach_angle_deg']=35.
+                plan['force_guided']=True
+                plan['selected_edge_world']=candidate['world_edge'].copy()
+                plan['inset_edge_world']=inward_offset_segment(candidate['world_edge'],direction,.03)
+                plan['inset_distance_m']=.03
+                # A real sheet needs room below the jaws: retain the original
+                # 3 mm margin, plus sheet thickness and 3 mm deformation room.
+                fold_clearance=.003 if cloth is None else .006+cloth.thickness
+                twist=corner_tool_z_twist(candidate['world_edge'],points[0],direction)
+                append_axis_aimed_fold(plan,model,scene.ROBOTIQ_JOINT_MULTIPLIERS,
+                                       clearance_m=fold_clearance,surface=surface,stop_angle_deg=120.,tool_z_twist_deg=twist,lift_height_m=.02)
+                plan['inset_edge_world']=plan['fold_axis'].copy()
+                plan.update(world_base=self.captured_world_base.copy(),paper_pose=self.captured_cube_world.copy())
+                checker=PaperExecutor(scene,self.stage,self.robot,self.world,self.robot_base_path,self.tool_path,model,host,self._set_path_status)
                 checker.preflight(plan)
                 plan['short_edge_length_m']=candidate['length_m']
+                plan['edge_fit_rms_m']=candidate['edge_fit_rms_m']
+                plan['selected_edge_polyline_world']=candidate['world_polyline'].copy()
+                plan['target_source']=candidate['target_source']
                 self.target_pixels=candidate['pixels']
-                print(f'SHORT EDGE selected: {candidate["length_m"]:.4f}m; candidate={candidate_index}; inward={direction.tolist()}',flush=True)
+                print(f'BOUNDARY EDGE selected: {candidate["length_m"]:.4f}m; source={candidate["target_source"]}; length_rank={candidate["length_rank"]}; candidate={candidate_index}; inward={direction.tolist()}; insertion={plan["insertion_m"]*1000:.1f} mm; along edge={plan["along_edge_offset_m"]*1000:.1f} mm; line-fit RMS={plan["edge_fit_rms_m"]*1000:.2f} mm; lift={plan["lift_height_m"]*1000:.0f} mm; local tool Z twist={plan["fold_tool_z_twist_deg"][-1]:.2f} deg; resting-cloth gap gate disabled',flush=True)
                 return plan
             except ValueError as error:
                 errors.append(f'short-edge corner {candidate_index}: {error}')
                 print(f'Candidate rejected: {errors[-1]}',flush=True)
             finally:
-                checker.close()
-        raise ValueError('No feasible short-edge grasp. '+' | '.join(errors))
+                if checker is not None:checker.close()
+        raise ValueError('No feasible short-edge grasp (long-edge fallback disabled). '+' | '.join(errors))
 
 
 def spawn_fabric_proxy(world, stage):
+    from reference_gripper import install_pad_material
+    install_pad_material(stage)
     scene = host.lrbo.SCENE
     if os.environ.get('ISAAC_HEADLESS') == '1':
         from pxr import UsdLux
@@ -434,18 +525,26 @@ def spawn_fabric_proxy(world, stage):
         xy=np.fromstring(os.environ['FABRIC_TEST_CENTER_XY'],sep=',')
         if xy.shape!=(2,) or np.any(abs(xy-scene.WORKSPACE_CENTER[:2])>available):
             raise ValueError('Test cloth center is outside allowed workspace')
-    proxy = scene.FixedCuboid(prim_path='/GreenCube', name='fabric_proxy', size=1., scale=size,
-        position=np.r_[xy, scene.TABLE_HEIGHT+scene.TABLE_THICKNESS+size[2]/2],
-        orientation=np.array([np.cos(yaw/2),0.,0.,np.sin(yaw/2)]), color=np.ones(3))
-    from pxr import UsdPhysics
-    UsdPhysics.CollisionAPI(stage.GetPrimAtPath('/GreenCube')).CreateCollisionEnabledAttr(False)
-    world.scene.add(proxy)
+    from workspace_surface import create_cloth_proxy
+    proxy=create_cloth_proxy(world,stage,scene,xy,yaw,size,scene.fabric_surface)
     print(f'White fabric: 0.50 x 0.25 m; center={xy.tolist()}; yaw={np.degrees(yaw):.1f}', flush=True)
     return proxy
 
 
 def configure_fabric_scene(scene):
     if os.environ.get("ISAAC_HEADLESS") == "1": scene.create_d435_viewport = lambda: None
+    original_world=scene.World
+    def force_tracking_world(*args,**kwargs):
+        kwargs.update(physics_dt=1./240.,rendering_dt=1./60.)
+        params=dict(kwargs.get('sim_params') or {})
+        params.update(enable_scene_query_support=True,use_gpu_pipeline=False)
+        kwargs['sim_params']=params
+        world=original_world(*args,**kwargs)
+        physics=world.get_physics_context()
+        gpu=os.environ.get('FABRIC_DEFORMABLE','1')!='0'
+        physics.enable_gpu_dynamics(gpu);physics.set_broadphase_type('GPU' if gpu else 'MBP')
+        return world
+    scene.World=force_tracking_world
     scene.TABLE_WIDTH = 1.40
     scene.TABLE_DEPTH = 1.00
     scene.UR5E_BASE_POSITION = np.array([scene.WORKSPACE_CENTER[0],
@@ -455,6 +554,15 @@ def configure_fabric_scene(scene):
     scene.CAMERA_POSITION = np.array([scene.WORKSPACE_CENTER[0], .65, .85], dtype=np.float32)
     scene.CAMERA_TARGET = np.array([scene.WORKSPACE_CENTER[0], .08,
         scene.TABLE_HEIGHT+scene.TABLE_THICKNESS], dtype=np.float32)
+    def create_uneven_workspace(world,stage):
+        from workspace_surface import WorkspaceSurface
+        seed=int(os.environ['FABRIC_SURFACE_SEED']) if 'FABRIC_SURFACE_SEED' in os.environ else int(np.random.SeedSequence().generate_state(1)[0])
+        scene.fabric_surface=WorkspaceSurface(seed,scene.WORKSPACE_CENTER[:2],scene.TABLE_HEIGHT+scene.TABLE_THICKNESS)
+        metadata=scene.fabric_surface.install(stage)
+        folder=host.lrbo.WORKSPACE_ROOT/'logs';folder.mkdir(exist_ok=True)
+        (folder/f'fabric_surface_{seed}.json').write_text(json.dumps(metadata,indent=2))
+        print(f'Uneven table: bending-gap seed={seed}; gap={scene.fabric_surface.source.gap*1000:.3f} mm; step={scene.fabric_surface.source.step*1000:.3f} mm; stiffness=18000 damping=120',flush=True)
+    scene.create_workspace=create_uneven_workspace
     original_create_camera = scene.create_d435
 
     def create_zoomed_camera():
@@ -481,6 +589,11 @@ def install_fabric_initial_pose(scene):
         positions = np.asarray(robot.get_joint_positions()).copy()
         positions[arm_indices] = np.radians(FABRIC_INITIAL_JOINTS_DEG)
         positions[gripper_indices] = 0.
+        from reference_gripper import GRIPPER_STIFFNESS,GRIPPER_DAMPING
+        controller=robot.get_articulation_controller()
+        kp,kd=controller.get_gains();kp=np.asarray(kp).reshape(-1).copy();kd=np.asarray(kd).reshape(-1).copy()
+        kp[gripper_indices]=GRIPPER_STIFFNESS;kd[gripper_indices]=GRIPPER_DAMPING
+        controller.set_gains(kps=kp,kds=kd,save_to_usd=False)
         robot.set_joints_default_state(positions=positions, velocities=np.zeros_like(positions))
         robot.set_joint_positions(positions)
         robot.set_joint_velocities(np.zeros_like(positions))

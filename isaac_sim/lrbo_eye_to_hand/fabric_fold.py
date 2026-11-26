@@ -11,7 +11,7 @@ def append_inward_fold(plan,model,multipliers,angle_deg=90.):
     tip=np.asarray(plan['corner'],dtype=float)
     derivative=np.cross(axis,tip-pivot)
     sign=1. if derivative[2]>=0 else -1.
-    _,offset=support(model,multipliers,.7,plan['rotation'],plan['pad'])
+    _,offset=support(model,multipliers,.7,plan['rotation'],plan['pad'],front_direction=plan.get('support_direction'))
     tcp=[];tips=[];rotations=[]
     if not np.isfinite(angle_deg) or not 0 < angle_deg <= 180:
         raise ValueError('Fold angle must be within (0,180] degrees')
@@ -55,7 +55,7 @@ def append_mirror_fold(plan,model,multipliers,tool_turn_deg=0.,upright_before_tr
         upright_rotations=[];upright_tcp=[]
         for fraction in np.linspace(0.,1.,max(2,int(np.ceil(np.degrees(angle)))+1)):
             r=rotation_axis_angle(turn_axis,angle*fraction)@plan['rotation']
-            _,offset=support(model,multipliers,.7,r,plan['pad'])
+            _,offset=support(model,multipliers,.7,r,plan['pad'],front_direction=plan.get('support_direction'))
             upright_rotations.append(r);upright_tcp.append(tip-r@offset)
         transfer_rotation=upright_rotations[-1]
         plan.update(upright_rotations=np.array(upright_rotations),upright_tcp=np.array(upright_tcp),
@@ -64,7 +64,7 @@ def append_mirror_fold(plan,model,multipliers,tool_turn_deg=0.,upright_before_tr
     for fraction in np.linspace(0.,1.,181):
         point=pivot+rotation_axis_angle(axis,sign*np.pi*fraction)@(tip-pivot)
         rotation=rotation_axis_angle(axis,sign*np.radians(tool_turn_deg)*fraction)@transfer_rotation
-        _,offset=support(model,multipliers,.7,rotation,plan['pad'])
+        _,offset=support(model,multipliers,.7,rotation,plan['pad'],front_direction=plan.get('support_direction'))
         tips.append(point);rotations.append(rotation);tcp.append(point-rotation@offset)
     plan.update(fold_tip=np.array(tips),fold_tcp=np.array(tcp),fold_rotations=np.array(rotations),
                 fold_axis=edge,fold_angle_deg=180.,tool_turn_deg=float(tool_turn_deg),
@@ -72,8 +72,8 @@ def append_mirror_fold(plan,model,multipliers,tool_turn_deg=0.,upright_before_tr
     return plan
 
 
-def append_axis_aimed_fold(plan,model,multipliers,clearance_m=.003):
-    """Keep the closure pose along the arc, then rigidly orbit the inset axis.
+def append_axis_aimed_fold(plan,model,multipliers,clearance_m=.003,surface=None,stop_angle_deg=None,tool_z_twist_deg=0.,lift_height_m=0.):
+    """Lift first when requested, then aim and orbit with optional local Z twist.
 
     Stop at the first closed-gripper geometry clearance boundary. The 60 mm
     mirror point remains a reference, never a promise that the path reaches it.
@@ -82,12 +82,18 @@ def append_axis_aimed_fold(plan,model,multipliers,clearance_m=.003):
     from edge_tip_path import transform_points
     if not np.isfinite(clearance_m) or clearance_m<=0:
         raise ValueError('Fold clearance must be positive')
+    if stop_angle_deg is not None and (not np.isfinite(stop_angle_deg) or not 90.<stop_angle_deg<180.):
+        raise ValueError('Other-side hold angle must be between 90 and 180 degrees')
+    if not np.isfinite(tool_z_twist_deg):raise ValueError('Tool Z twist must be finite')
+    if not np.isfinite(lift_height_m) or lift_height_m<0:raise ValueError('Lift height must be finite and nonnegative')
+    if lift_height_m>0:
+        return _lift_then_axis_fold(plan,model,multipliers,clearance_m,surface,stop_angle_deg,tool_z_twist_deg,lift_height_m)
     tip=np.asarray(plan['corner'],dtype=float)
     edge=np.asarray(plan['inset_edge_world'],dtype=float).copy();edge[:,2]=tip[2]
     axis=unit(edge[1]-edge[0]);pivot=edge[0]
     if np.cross(axis,tip-pivot)[2]<0:axis=-axis
     r0=np.asarray(plan['rotation'])
-    _,offset=support(model,multipliers,.7,r0,plan['pad'])
+    _,offset=support(model,multipliers,.7,r0,plan['pad'],front_direction=plan.get('support_direction'))
     def arc(angle):return pivot+rotation_axis_angle(axis,angle)@(tip-pivot)
     def aiming(angle):
         toward=pivot-(arc(angle)-r0@offset)
@@ -107,18 +113,27 @@ def append_axis_aimed_fold(plan,model,multipliers,clearance_m=.003):
     vertices=np.concatenate([transform_points(inverse@model.pose(name,values),v)
                              for name,v in model.collision_vertices() if name.startswith('robotiq_')])
     start_tcp=arc(align)-r0@offset
+    nominal_stop=np.pi if stop_angle_deg is None else np.radians(stop_angle_deg)
+    def twist_fraction(angle):return np.clip((angle-align)/max(nominal_stop-align,1e-12),0.,1.)
     def rigid(angle):
         turn=rotation_axis_angle(axis,angle-align)
-        return pivot+turn@(start_tcp-pivot),turn@r0
+        # Right multiplication rotates about the instantaneous tool-local Z.
+        # Keep TCP on its original orbit; the pad follows the added wrist roll.
+        local_twist=rotation_axis_angle([0.,0.,1.],np.radians(tool_z_twist_deg)*twist_fraction(angle))
+        return pivot+turn@(start_tcp-pivot),turn@r0@local_twist
     def clearance(angle):
         tcp,r=rigid(angle)
-        return float((vertices@r.T+tcp)[:,2].min()-tip[2])
+        points=vertices@r.T+tcp
+        return surface.clearance(points) if surface is not None else float(points[:,2].min()-tip[2])
     if clearance(align)<clearance_m:
         raise ValueError('Insufficient gripper clearance when tool Z aims at reference line')
     stop=np.pi
     for lo,hi in zip(np.linspace(align,np.pi,721)[:-1],np.linspace(align,np.pi,721)[1:]):
         if clearance(hi)<clearance_m:
             stop=brentq(lambda a:clearance(a)-clearance_m,lo,hi,xtol=1e-12);break
+    if stop_angle_deg is not None:
+        stop=min(stop,np.radians(stop_angle_deg))
+        if stop<=max(align,np.pi/2):raise ValueError('Cannot safely cross the reference axis to the other side')
     first=np.linspace(0,align,max(2,int(np.ceil(np.degrees(align)))+1))
     second=np.linspace(align,stop,max(2,int(np.ceil(np.degrees(stop-align)))+1))[1:]
     tcp=[arc(a)-r0@offset for a in first];rotations=[r0.copy() for _ in first]
@@ -126,11 +141,82 @@ def append_axis_aimed_fold(plan,model,multipliers,clearance_m=.003):
         p,r=rigid(a);tcp.append(p);rotations.append(r)
     angles=np.r_[first,second]
     plan.update(fold_tcp=np.array(tcp),fold_rotations=np.array(rotations),
-                fold_tip=np.array([arc(a) for a in angles]),fold_axis=edge,fold_offset=offset,
+                fold_tip=np.array(tcp)+np.asarray(rotations)@offset,fold_axis=edge,fold_offset=offset,
+                tool_z_twist_deg=float(tool_z_twist_deg),
+                fold_tool_z_twist_deg=np.array([tool_z_twist_deg*twist_fraction(a) for a in angles]),
                 fold_phases=['arc to aim reference']*len(first)+['rigid reference rotation']*len(second),
                 fold_angles_rad=angles,fold_angle_deg=float(np.degrees(stop)),
                 axis_alignment_deg=float(np.degrees(align)),axis_alignment_index=len(first)-1,
+                lift_height_m=float(lift_height_m),lift_end_index=0,
                 fold_clearance_m=float(clearance_m),axis_aimed_fold=True,
                 stopped_before_mirror=bool(stop<np.pi-1e-8),
-                mirror_reference=mirror_point_across_edge(tip,edge),fold_stop_point=arc(stop))
+                mirror_reference=mirror_point_across_edge(tip,edge),fold_stop_point=np.array(tcp[-1])+rotations[-1]@offset)
+    if stop_angle_deg is not None:
+        plan['other_side_hold']=True
+        plan.pop('mirror_reference',None)
+    return plan
+
+
+def _lift_then_axis_fold(plan,model,multipliers,clearance_m,surface,stop_angle_deg,twist_deg,lift_height):
+    """Complete a vertical lift, aim at the original table axis, then orbit."""
+    from scipy.optimize import brentq
+    from edge_tip_path import transform_points
+    r0=np.asarray(plan['rotation']);tip=np.asarray(plan['corner'],dtype=float)
+    edge=np.asarray(plan['inset_edge_world'],dtype=float).copy();edge[:,2]=tip[2]
+    pivot=edge[0];axis=unit(edge[1]-edge[0])
+    if np.cross(axis,tip-pivot)[2]<0:axis=-axis
+    _,offset=support(model,multipliers,.7,r0,plan['pad'],front_direction=plan.get('support_direction'))
+    closed_tcp=tip-r0@offset
+    lifted_tcp=closed_tcp+np.array([0.,0.,lift_height])
+    toward=pivot-lifted_tcp;toward-=axis*(toward@axis);toward=unit(toward)
+    current_z=r0[:,2]
+    aim_angle=np.arctan2(axis@np.cross(current_z,toward),np.clip(current_z@toward,-1.,1.))
+    aimed=rotation_axis_angle(axis,aim_angle)@r0
+    if aimed[:,2]@toward<1-1e-8:raise ValueError('Lifted tool cannot aim at reference axis')
+    values={name:.7*ratio for name,ratio in multipliers.items()}
+    inverse=np.linalg.inv(model.pose('tool0',values))
+    vertices=np.concatenate([transform_points(inverse@model.pose(name,values),v)
+                             for name,v in model.collision_vertices() if name.startswith('robotiq_')])
+    def clearance(tcp,r):
+        points=vertices@r.T+tcp
+        return surface.clearance(points) if surface is not None else float(points[:,2].min()-tip[2])
+    aim_angles=np.linspace(0.,aim_angle,max(2,int(np.ceil(abs(np.degrees(aim_angle))))+1))
+    for angle in aim_angles:
+        if clearance(lifted_tcp,rotation_axis_angle(axis,angle)@r0)<clearance_m:
+            raise ValueError('Insufficient gripper clearance while aiming after vertical lift')
+    nominal_stop=np.pi if stop_angle_deg is None else np.radians(stop_angle_deg)
+    def orbit(angle):
+        turn=rotation_axis_angle(axis,angle)
+        twist=rotation_axis_angle([0.,0.,1.],np.radians(twist_deg)*np.clip(angle/nominal_stop,0.,1.))
+        return pivot+turn@(lifted_tcp-pivot),turn@aimed@twist
+    stop=np.pi
+    grid=np.linspace(0.,np.pi,721)
+    for lo,hi in zip(grid[:-1],grid[1:]):
+        if clearance(*orbit(hi))<clearance_m:
+            stop=brentq(lambda a:clearance(*orbit(a))-clearance_m,lo,hi,xtol=1e-12);break
+    if stop_angle_deg is not None:
+        stop=min(stop,nominal_stop)
+        if stop<=np.pi/2:raise ValueError('Cannot safely cross reference axis after lift')
+    lift=np.linspace(0.,lift_height,max(2,int(np.ceil(lift_height/.001))+1))
+    tcp=[closed_tcp+np.array([0.,0.,h]) for h in lift];rotations=[r0.copy() for _ in lift]
+    phases=['lift before reference rotation']*len(lift)
+    for angle in aim_angles[1:]:
+        tcp.append(lifted_tcp.copy());rotations.append(rotation_axis_angle(axis,angle)@r0)
+        phases.append('aim reference after lift')
+    alignment_index=len(tcp)-1
+    orbit_angles=np.linspace(0.,stop,max(2,int(np.ceil(np.degrees(stop)))+1))[1:]
+    for angle in orbit_angles:
+        p,r=orbit(angle);tcp.append(p);rotations.append(r);phases.append('rigid reference rotation')
+    angles=np.r_[np.zeros(alignment_index+1),orbit_angles]
+    tcp=np.asarray(tcp);rotations=np.asarray(rotations);tips=tcp+rotations@offset
+    plan.update(fold_tcp=tcp,fold_rotations=rotations,fold_tip=tips,fold_axis=edge,fold_offset=offset,
+                tool_z_twist_deg=float(twist_deg),fold_tool_z_twist_deg=twist_deg*np.clip(angles/nominal_stop,0.,1.),
+                fold_phases=phases,fold_angles_rad=angles,fold_angle_deg=float(np.degrees(stop)),
+                axis_alignment_deg=float(abs(np.degrees(aim_angle))),axis_alignment_index=alignment_index,
+                lift_height_m=float(lift_height),lift_end_index=len(lift)-1,
+                fold_clearance_m=float(clearance_m),axis_aimed_fold=True,
+                stopped_before_mirror=bool(stop<np.pi-1e-8),fold_stop_point=tips[-1])
+    if stop_angle_deg is not None:
+        plan['other_side_hold']=True;plan.pop('mirror_reference',None)
+    else:plan['mirror_reference']=mirror_point_across_edge(tip,edge)
     return plan

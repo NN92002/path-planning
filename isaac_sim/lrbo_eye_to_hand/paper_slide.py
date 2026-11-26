@@ -43,7 +43,7 @@ def slide_geometry(corners, axis, roll):
     return corners[i], inward, rotation
 
 
-def support(model, multipliers, angle, rotation, pad=None):
+def support(model, multipliers, angle, rotation, pad=None,front_direction=None):
     values = {name: angle * ratio for name, ratio in multipliers.items()}
     tcp_inverse = np.linalg.inv(model.pose('tool0', values))
     candidates = []
@@ -55,7 +55,13 @@ def support(model, multipliers, angle, rotation, pad=None):
             oriented = local @ rotation.T
             low = np.min(oriented[:, 2])
             # Support face/edge centroid, rather than arbitrary STL vertex ordering.
-            point = local[oriented[:, 2] <= low + 1e-7].mean(axis=0)
+            contact=local[oriented[:, 2] <= low + 1e-7]
+            if front_direction is not None:
+                forward=(contact@rotation.T)@unit(front_direction)
+                contact=contact[forward>=forward.max()-1e-7]
+            point = contact.mean(axis=0)
+            # Mesh vertices within the face tolerance need not be coplanar.
+            point += (low-rotation[2]@point)*rotation[2]
             candidates.append((low, name, point))
     if not candidates:
         raise ValueError('Contact finger collision geometry missing')
@@ -69,16 +75,19 @@ def contact_path(model, multipliers, corners, table_z):
     return contact_at_target(model, multipliers, corner, rotation, inward, table_z)
 
 
-def contact_at_target(model, multipliers, corner, rotation, inward, table_z):
+def contact_at_target(model, multipliers, corner, rotation, inward, table_z, outside_distance=.04,front_direction=None):
     # Roll is chosen so the finger opening has a vertical component.
-    pad, offset = support(model, multipliers, 0., rotation)
+    pad, offset = support(model, multipliers, 0., rotation,front_direction=front_direction)
     target = corner.copy(); target[2] = table_z
-    start = target - .04 * inward
+    if not np.isfinite(outside_distance) or outside_distance<=0: raise ValueError("Invalid outside distance")
+    start = target - outside_distance * inward
     contacts = linear_path(start, target, .002)
     tcp = contacts - rotation @ offset
     closure = []
     for angle in np.linspace(0., .7, 71):
-        _, moving_offset = support(model, multipliers, angle, rotation, pad)
+        _, moving_offset = support(model, multipliers, angle, rotation, pad,front_direction=front_direction)
         closure.append((target - rotation @ moving_offset, angle))
-    return dict(rotation=rotation, contact=contacts, tcp=tcp, closure=closure,
-                pad=pad, corner=target, inward=inward)
+    plan=dict(rotation=rotation, contact=contacts, tcp=tcp, closure=closure,
+              pad=pad, corner=target, inward=inward)
+    if front_direction is not None:plan['support_direction']=np.asarray(front_direction).copy()
+    return plan

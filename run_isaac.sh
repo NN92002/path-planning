@@ -2,13 +2,19 @@
 set -euo pipefail
 project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 isaac_root="${ISAAC_PATH:-/home/neaf6000pro/isaacsim}"
+# These control loops use small matrices; a large BLAS thread pool makes each
+# waypoint slower. PhysX keeps its independent native worker pool.
+export OPENBLAS_NUM_THREADS="${ISAAC_BLAS_THREADS:-1}"
+export MKL_NUM_THREADS="${ISAAC_BLAS_THREADS:-1}"
+export OMP_NUM_THREADS="${ISAAC_BLAS_THREADS:-1}"
 case "${1:-edge}" in
     fabric) entry="$project_root/isaac_sim/lrbo_eye_to_hand/run_fabric_slide.py" ;;
+    cloth-check) entry="$project_root/isaac_sim/lrbo_eye_to_hand/check_cloth_physics.py" ;;
     paper) entry="$project_root/isaac_sim/lrbo_eye_to_hand/run_paper_slide.py" ;;
     edge) entry="$project_root/isaac_sim/lrbo_eye_to_hand/run_lrbo_cube_edge.py" ;;
     opencv) entry="$project_root/isaac_sim/ur5e_camera_scene_charuco_calibration.py" ;;
     lrbo) entry="$project_root/isaac_sim/lrbo_eye_to_hand/run_lrbo_isaac.py" ;;
-    *) echo "Usage: $0 [fabric|paper|edge|opencv|lrbo]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [fabric|cloth-check|paper|edge|opencv|lrbo]" >&2; exit 2 ;;
 esac
 if [[ ! -x "$isaac_root/python.sh" ]]; then
     echo "Isaac python.sh not found: $isaac_root; set ISAAC_PATH" >&2

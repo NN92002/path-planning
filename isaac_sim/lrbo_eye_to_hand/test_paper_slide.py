@@ -2,14 +2,31 @@ import unittest
 from pathlib import Path
 import cv2
 import numpy as np
-from paper_slide import detect_paper, pixels_on_table, contact_path, support
-from edge_tip_path import URDFModel
+from paper_slide import detect_paper, pixels_on_table, contact_path, support,contact_at_target
+from edge_tip_path import URDFModel,tool_orientation,transform_points
 
 RATIOS = dict(zip(('robotiq_finger_joint', 'robotiq_left_inner_knuckle_joint',
     'robotiq_left_inner_finger_joint', 'robotiq_right_outer_knuckle_joint',
     'robotiq_right_inner_knuckle_joint', 'robotiq_right_inner_finger_joint'), (1,-1,1,-1,-1,1)))
 
 class PaperTests(unittest.TestCase):
+    def test_flat_35_degree_bevel_uses_leading_edge_not_face_centre(self):
+        model=URDFModel(Path(__file__).parent.parent/'ur5e_robotiq_2f140.urdf')
+        _,axis,roll,_=model.closed_tip(RATIOS)
+        inward=np.array([-1.,0,0])
+        rotation,_,_=tool_orientation([0,1,0],[0,0,1],axis,roll,35,toward=inward)
+        name,centre=support(model,RATIOS,0.,rotation)
+        _,front=support(model,RATIOS,0.,rotation,name,front_direction=inward)
+        self.assertGreater((rotation@(front-centre))@inward,.01)
+        self.assertAlmostEqual((rotation@front)[2],(rotation@centre)[2],places=9)
+        plan=contact_at_target(model,RATIOS,np.array([.4,0,.03]),rotation,inward,.03,
+                               outside_distance=.03,front_direction=inward)
+        vertices=dict(model.collision_vertices())[plan['pad']]
+        local=transform_points(np.linalg.inv(model.pose('tool0',{}))@model.pose(plan['pad'],{}),vertices)
+        world=local@rotation.T+plan['tcp'][-1]
+        low=world[world[:,2]<=world[:,2].min()+1e-7]
+        self.assertAlmostEqual((low@inward).max(),plan['contact'][-1]@inward,places=7)
+
     def test_camera_polygon(self):
         rgb = np.zeros((240,320,3), np.uint8)
         polygon = np.array([[80,40],[230,65],[210,180],[60,155]])

@@ -17,7 +17,7 @@ def measured_pad_contact(model,joint_names,joint_positions,world_base,pad):
     return points[points[:,2]<=height+1e-7].mean(axis=0)
 
 
-def measured_gripper_clearance(model,joint_names,joint_positions,world_base,table_z):
+def measured_gripper_clearance(model,joint_names,joint_positions,world_base,table_z,surface=None):
     """Lowest measured collision vertex over all Robotiq links."""
     positions=np.asarray(joint_positions,dtype=float)
     if positions.shape!=(len(joint_names),) or not np.isfinite(positions).all():
@@ -25,5 +25,10 @@ def measured_gripper_clearance(model,joint_names,joint_positions,world_base,tabl
     values=dict(zip(joint_names,positions))
     if not hasattr(model,'_contact_pad_vertices'):
         model._contact_pad_vertices=dict(model.collision_vertices())
-    return min(float(transform_points(world_base@model.pose(name,values),vertices)[:,2].min()-table_z)
-               for name,vertices in model._contact_pad_vertices.items() if name.startswith('robotiq_'))
+    minimum=float('inf')
+    for name,vertices in model._contact_pad_vertices.items():
+        if not name.startswith('robotiq_'):continue
+        points=transform_points(world_base@model.pose(name,values),vertices)
+        value=surface.clearance(points) if surface is not None else float(points[:,2].min()-table_z)
+        minimum=min(minimum,value)
+    return minimum
