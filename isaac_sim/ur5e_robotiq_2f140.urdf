@@ -751,9 +751,9 @@
 
       <origin rpy="0 0 0" xyz="-0.017267157 -0.042565402 -0.007962588" />
       <geometry>
-        <mesh filename="meshes/griper-base.STL" scale="0.001 0.001 0.001" />
+        <mesh filename="meshes/finger-fat.STL" scale="0.001 0.001 0.001" />
       </geometry>
-      <material name="">
+      <material name="TPU_95A">
         <color rgba="0.9 0.9 0.9 1" />
       </material>
     </visual>
@@ -761,7 +761,7 @@
 
       <origin rpy="0 0 0" xyz="-0.017267157 -0.042565402 -0.007962588" />
       <geometry>
-        <mesh filename="meshes/griper-base.STL" scale="0.001 0.001 0.001" />
+        <mesh filename="meshes/finger-fat.STL" scale="0.001 0.001 0.001" />
       </geometry>
     </collision>
   </link>
@@ -858,9 +858,9 @@
 
       <origin rpy="0 0 0" xyz="-0.017267157 -0.042565402 -0.007962588" />
       <geometry>
-        <mesh filename="meshes/griper-base.STL" scale="0.001 0.001 0.001" />
+        <mesh filename="meshes/finger-fat.STL" scale="0.001 0.001 0.001" />
       </geometry>
-      <material name="">
+      <material name="TPU_95A">
         <color rgba="0.9 0.9 0.9 1" />
       </material>
     </visual>
@@ -868,7 +868,7 @@
 
       <origin rpy="0 0 0" xyz="-0.017267157 -0.042565402 -0.007962588" />
       <geometry>
-        <mesh filename="meshes/griper-base.STL" scale="0.001 0.001 0.001" />
+        <mesh filename="meshes/finger-fat.STL" scale="0.001 0.001 0.001" />
       </geometry>
     </collision>
   </link>

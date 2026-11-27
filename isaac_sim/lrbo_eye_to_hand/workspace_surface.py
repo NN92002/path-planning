@@ -38,6 +38,12 @@ class WorkspaceSurface:
             height=np.where(mask,self.nominal_z+z,height)
         return height
 
+    @property
+    def upper_height(self):
+        """Conservative solid tabletop maximum for collision broad-phase checks."""
+        return self.nominal_z+max(board.step+abs(board.ramp)*max(abs(board.x_bounds[0]-SEAM),abs(board.x_bounds[1]-SEAM))
+                                  +sum(abs(wave.amplitude) for wave in board.waves) for board in self.source.boards)
+
     def clearance(self,points):
         points=np.asarray(points,dtype=float)
         difference=points[:,2]-self.height_xy(points[:,:2])

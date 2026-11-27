@@ -20,6 +20,13 @@ class SurfaceTests(unittest.TestCase):
         self.assertTrue(np.isfinite(a.height_xy([[.45,0.]],bridge_gap=True)[0]))
         self.assertTrue(np.isnan(a.height_xy([[2.,2.]])[0]))
         self.assertEqual((a.source.stiffness,a.source.damping),(18000.,120.))
+    def test_collision_broad_phase_height_bound_is_conservative(self):
+        for seed in range(10):
+            surface=WorkspaceSurface(seed)
+            x,y=np.meshgrid(np.linspace(-.24,1.14,80),np.linspace(-.49,.49,80))
+            heights=surface.height_xy(np.c_[x.ravel(),y.ravel()])
+            self.assertLessEqual(np.nanmax(heights),surface.upper_height+1e-12)
+
     def test_clearance_follows_local_height_instead_of_flat_plane(self):
         surface=WorkspaceSurface(1002,nominal_z=.02)
         xy=np.array([[.72,-.15],[.7,.2]])

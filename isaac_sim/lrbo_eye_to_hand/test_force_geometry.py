@@ -24,4 +24,31 @@ class ForceGeometryTests(unittest.TestCase):
         actual_model=SimpleNamespace(pose=lambda *args:np.eye(4),collision_vertices=lambda:[('robotiq_right_inner_finger',vertices)])
         self.assertAlmostEqual(measured_gripper_clearance(actual_model,['q'],[0.],np.eye(4),.03),-.01)
 
+    def test_micrometre_pad_roundoff_is_allowed_but_real_collision_is_rejected(self):
+        e=self.setup_executor();plan={'world_base':np.eye(4),'pad':'robotiq_right_inner_finger_pad'}
+        for link in ['robotiq_left_inner_finger_pad','upper_arm_link']:
+            e._checked_target(np.zeros(1),np.zeros(1),plan,[(link,np.array([[0.,0.,.03-.000001]]))],[-1.],[1.])
+            with self.assertRaisesRegex(ValueError,'1.000 mm'):
+                e._checked_target(np.zeros(1),np.zeros(1),plan,[(link,np.array([[0.,0.,.029]]))],[-1.],[1.])
+
+    def test_broad_phase_only_skips_links_proven_above_table(self):
+        from unittest.mock import Mock
+        e=self.setup_executor();height=Mock(return_value=np.array([.03]))
+        e.scene.fabric_surface=SimpleNamespace(upper_height=.031,height_xy=height)
+        plan={'world_base':np.eye(4),'pad':'pad'}
+        e._checked_target(np.zeros(1),np.zeros(1),plan,[('upper_arm_link',np.array([[0,0,.2]]))],[-1.],[1.])
+        height.assert_not_called()
+        with self.assertRaises(ValueError):
+            e._checked_target(np.zeros(1),np.zeros(1),plan,[('upper_arm_link',np.array([[0,0,.029]]))],[-1.],[1.])
+        height.assert_called_once()
+
+    def test_collision_between_safe_joint_endpoints_is_still_rejected(self):
+        e=self.setup_executor();plan={'world_base':np.eye(4),'pad':'pad'}
+        def pose(frame,values):
+            transform=np.eye(4);transform[2,3]=-.002*(1-4*(values['q']-.5)**2)
+            return transform
+        e.model.pose=pose
+        with self.assertRaises(ValueError):
+            e._checked_target(np.array([0.]),np.array([1.]),plan,[('upper_arm_link',np.array([[0,0,.031]]))],[-1.],[1.])
+
 if __name__=='__main__':unittest.main()

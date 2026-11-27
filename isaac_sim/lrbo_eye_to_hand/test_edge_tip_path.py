@@ -29,9 +29,9 @@ class GeometryTests(unittest.TestCase):
 
     def test_actual_closed_tip_geometry(self):
         offset,axis,roll,points=self.model.closed_tip(self.ratios)
-        np.testing.assert_allclose(offset,[0,0,.234591331],atol=1e-8)
+        np.testing.assert_allclose(offset,[0,0,.235224571],atol=1e-8)
         np.testing.assert_allclose(axis,[0,0,1],atol=1e-10)
-        for local in points.values(): np.testing.assert_allclose(local,[0,.033931325,-.00346296995],atol=1e-8)
+        for local in points.values(): np.testing.assert_allclose(local,[-.00249264,.03456456,-.00771699],atol=1e-8)
         self.assertAlmostEqual(np.dot(roll,axis),0)
         # Changing gripper closure changes offset: zero-q is not a fixed tool tip.
         tcp=self.model.pose('tool0',{})

@@ -80,6 +80,35 @@ class ClothReadback:
             print(f'Physical cloth settled: corner gaps mm={self.corner_gaps_mm().round(2).tolist()}; world center={self.points.mean(0).round(4).tolist()}',flush=True);self._reported=True
         return self.ready
 
+    def reset(self):
+        """Recreate only the deformable actor from its original authored state.
+
+        This CPU-readback scene cannot write GPU deformable node tensors.
+        Deactivating/re-enabling the prim resets native contact and velocity
+        state without resetting the world or robot articulation.
+        """
+        from pxr import Gf,UsdGeom,Vt
+        from omni.physx.scripts import physicsUtils
+        root=self.stage.GetPrimAtPath('/GreenCube')
+        root.SetActive(False)
+        try:
+            self.world.step(render=False)  # Flush removal of the old PhysX actor.
+        finally:root.SetActive(True)
+        physicsUtils.set_or_add_translate_op(UsdGeom.Xform(root),Gf.Vec3d(*map(float,self.center)))
+        rotation=Gf.Matrix3d(*map(float,self.rotation.T.ravel()))
+        physicsUtils.set_or_add_orient_op(UsdGeom.Xform(root),Gf.Quatf(rotation.ExtractRotation().GetQuat()))
+        mesh=UsdGeom.PointBased.Get(self.stage,'/GreenCube/SimMesh')
+        mesh.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(self._initial_sim_points.astype(np.float32)))
+        mesh.CreateVelocitiesAttr(Vt.Vec3fArray.FromNumpy(np.zeros_like(self._initial_sim_points,dtype=np.float32)))
+        self.points=None;self.corner_ids=None;self.previous=None;self.previous_time=None
+        self.stable_since=None;self.ready=False;self.last_error=None;self._reported=False
+        self.last_diag=-10.
+        for name in ('settling_window','settling_rms','settling_corner'):
+            if hasattr(self,name):delattr(self,name)
+        self.world.step(render=False)  # Recreate and advance the restored actor.
+        self.poll(float(self.world.current_time))
+        print('CLOTH RESET: initial shape restored; nodal velocities reset; waiting to settle',flush=True)
+
     def corner_gaps_mm(self):
         corners=self.points[self.corner_ids]
         return (corners[:,2]-self.surface.height_xy(corners[:,:2],bridge_gap=True))*1000

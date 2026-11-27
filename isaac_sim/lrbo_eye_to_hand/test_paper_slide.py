@@ -4,14 +4,15 @@ import cv2
 import numpy as np
 from paper_slide import detect_paper, pixels_on_table, contact_path, support,contact_at_target
 from edge_tip_path import URDFModel,tool_orientation,transform_points
+from test_reference_gripper import legacy_pad_model
 
 RATIOS = dict(zip(('robotiq_finger_joint', 'robotiq_left_inner_knuckle_joint',
     'robotiq_left_inner_finger_joint', 'robotiq_right_outer_knuckle_joint',
     'robotiq_right_inner_knuckle_joint', 'robotiq_right_inner_finger_joint'), (1,-1,1,-1,-1,1)))
 
 class PaperTests(unittest.TestCase):
-    def test_flat_35_degree_bevel_uses_leading_edge_not_face_centre(self):
-        model=URDFModel(Path(__file__).parent.parent/'ur5e_robotiq_2f140.urdf')
+    def test_legacy_flat_35_degree_bevel_uses_leading_edge_not_face_centre(self):
+        model=legacy_pad_model()
         _,axis,roll,_=model.closed_tip(RATIOS)
         inward=np.array([-1.,0,0])
         rotation,_,_=tool_orientation([0,1,0],[0,0,1],axis,roll,35,toward=inward)
@@ -43,8 +44,8 @@ class PaperTests(unittest.TestCase):
         points = pixels_on_table(np.array([[320,240],[370,240]]), k, camera, .03)
         np.testing.assert_allclose(points, [[.4,0,.03],[.497,0,.03]])
 
-    def test_real_robotiq_contact_during_closure(self):
-        model = URDFModel(Path(__file__).parent.parent/'ur5e_robotiq_2f140.urdf')
+    def test_legacy_45_degree_contact_during_closure(self):
+        model = legacy_pad_model()
         corners = np.array([[.35,-.1,.0305],[.56,-.1,.0305],[.56,.048,.0305],[.35,.048,.0305]])
         plan = contact_path(model, RATIOS, corners, .03)
         direction = plan['contact'][-1]-plan['contact'][0]

@@ -31,6 +31,7 @@ class SurfaceCloth(ClothReadback):
         edge_distance=np.min(self.shape.half_size-np.abs(xy_rest),axis=1)
         edge_lift=.0005*np.exp(-(edge_distance/.008)**2)
         vertices=np.c_[local,base-surface.nominal_z+self.thickness/2+self.contact_margin+.0002+self.shape.height(xy_rest)+edge_lift]
+        self._initial_sim_points=vertices.copy()
         self.initial_world=vertices@self.rotation.T+self.center
         self.initial_corners_xy=self.shape.corners*(1-compression)@self.rotation[:2,:2].T+xy
         root=UsdGeom.Xform.Define(stage,'/GreenCube')

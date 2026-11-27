@@ -26,6 +26,7 @@ class VolumeCloth(ClothReadback):
         physicsUtils.set_or_add_orient_op(root,Gf.Quatf(float(np.cos(yaw/2)),Gf.Vec3f(0,0,float(np.sin(yaw/2)))))
         points,tets=extrude_sheet(vertices,faces,self.thickness)
         self.tets=tets
+        self._initial_sim_points=points.copy()
         mesh=UsdGeom.TetMesh.Define(stage,'/GreenCube/SimMesh')
         mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(points))
         mesh.CreateTetVertexIndicesAttr(Vt.Vec4iArray.FromNumpy(tets))

@@ -5,6 +5,7 @@ from edge_tip_path import URDFModel,tool_orientation,transform_points
 from paper_slide import contact_at_target
 from fabric_fold import append_inward_fold, mirror_point_across_edge, append_mirror_fold, append_axis_aimed_fold
 from test_paper_slide import RATIOS
+from test_reference_gripper import legacy_pad_model
 
 class FoldTests(unittest.TestCase):
     def test_inset_axis_mirrors_original_point_60mm_inward(self):
@@ -28,8 +29,8 @@ class FoldTests(unittest.TestCase):
         radius=np.linalg.norm(plan['fold_tip']-np.array([.3,.03,.03]),axis=1)
         np.testing.assert_allclose(radius,.03,atol=1e-10)
 
-    def test_close_then_upright_and_vertical_mirror_transfer(self):
-        model=URDFModel(Path(__file__).parent.parent/'ur5e_robotiq_2f140.urdf')
+    def test_legacy_close_then_upright_and_vertical_mirror_transfer(self):
+        model=legacy_pad_model()
         _,axis,roll,_=model.closed_tip(RATIOS)
         rotation,_,_=tool_orientation([1,0,0],[0,0,1],axis,roll,45,toward=[0,1,0])
         plan=contact_at_target(model,RATIOS,np.array([.3,0,.03]),rotation,np.array([0,1,0]),.03)
@@ -154,8 +155,8 @@ class FoldTests(unittest.TestCase):
                 toward=plan['fold_axis'][0]-p;toward-=fold_axis*(toward@fold_axis);toward/=np.linalg.norm(toward)
                 np.testing.assert_allclose(r[:,2],toward,atol=1e-9)
 
-    def test_rigid_fold_about_inset_axis(self):
-        model=URDFModel(Path(__file__).parent.parent/'ur5e_robotiq_2f140.urdf')
+    def test_legacy_rigid_fold_about_inset_axis(self):
+        model=legacy_pad_model()
         _,axis,roll,_=model.closed_tip(RATIOS)
         rotation,_,_=tool_orientation([1,0,0],[0,0,1],axis,roll,45,toward=[0,1,0])
         plan=contact_at_target(model,RATIOS,np.array([.3,0,.03]),rotation,np.array([0,1,0]),.03)

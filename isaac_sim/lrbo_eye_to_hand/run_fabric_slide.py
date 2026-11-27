@@ -32,6 +32,7 @@ class FabricDetector(PaperDetector):
         self.use_scene_pose = True
         self._autopreview_started = False
         self.motion_recording = None
+        self._cloth_reset_requested = False
 
     def create_control_window(self):
         ui = host.lrbo.SCENE.ui
@@ -68,7 +69,9 @@ class FabricDetector(PaperDetector):
                     ui.Button("2. Generate path", clicked_fn=self.request_preview)
                     ui.Button("3. Execute motion", clicked_fn=self.request_execution)
                 self.force_status=ui.Label("Wrist force: idle | contact gate > 1 N | band 1-2 N | target 1.5 N",height=30,word_wrap=True)
-                ui.Button("STOP", height=32, clicked_fn=self.request_stop)
+                with ui.HStack(height=32,spacing=8):
+                    self._cloth_reset_button=ui.Button("New cloth / Reset",clicked_fn=self.request_cloth_reset)
+                    ui.Button("STOP",clicked_fn=self.request_stop)
                 self._path_status = ui.Label("Select saved calibration, then Enable vision.", height=70, word_wrap=True)
         self.load_folder()
         self.scan_models()
@@ -196,6 +199,47 @@ class FabricDetector(PaperDetector):
         super().clear_detection()
         self.fabric_geometry = None
 
+    def request_cloth_reset(self):
+        if self.busy() or self._execute_requested:
+            self._set_path_status('Stop motion / wait for inference before resetting cloth')
+            return
+        if self.world is not None and not self.world.is_playing():
+            self._set_path_status('Resume simulation before resetting cloth')
+            return
+        self._detect_requested=False;self._preview_requested=False
+        self._cloth_reset_requested=True
+
+    def _reset_cloth(self):
+        self._cloth_reset_requested=False
+        if self.busy() or self._execute_requested:
+            self._set_path_status('Stop motion / wait for inference before resetting cloth')
+            return
+        if self.world is not None and not self.world.is_playing():
+            self._set_path_status('Resume simulation before resetting cloth')
+            return
+        cloth=getattr(host.lrbo.SCENE,'fabric_cloth',None)
+        if cloth is None:
+            self._set_path_status('No physical cloth available to reset')
+            return
+        if self.executor is not None:self.executor.close();self.executor=None
+        self.clear_detection()
+        self.inference_model=None;self.fabric_vectors=None
+        for name in ('captured_depth','captured_cloth_points','captured_intrinsics','captured_camera_gt',
+                     'captured_world_base','captured_cube_world'):
+            if hasattr(self,name):delattr(self,name)
+        self.camera_reads_suspended=False
+        resume=getattr(self.camera,'resume',None)
+        if resume is not None:resume()
+        try:
+            from cloth_spawn import regenerate_cloth
+            scene=host.lrbo.SCENE
+            scene.fabric_cloth=regenerate_cloth(self.world,self.stage,cloth,scene.WORKSPACE_CENTER,
+                                                [scene.TABLE_WIDTH,scene.TABLE_DEPTH])
+            self._set_path_status('New cloth generated at random position/angle; wait to settle, then Enable vision and Generate path again')
+        except Exception as error:
+            cloth.last_error=str(error)
+            self._set_path_status(f'Cloth reset failed: {error}')
+
     def request_detection(self):
         if self.busy():
             self._set_path_status('Motion/inference already running')
@@ -302,6 +346,8 @@ class FabricDetector(PaperDetector):
         super().close()
 
     def process_commands(self):
+        button=getattr(self,'_cloth_reset_button',None)
+        if button is not None:button.enabled=not (self.busy() or self._execute_requested or self._cloth_reset_requested)
         # Prepare the separate review camera before starting any robot motion.
         if self._execute_requested and self.motion_recording is None:
             try:
@@ -328,6 +374,9 @@ class FabricDetector(PaperDetector):
                     self._set_path_status(f'Recording error: {error}')
 
     def _process_fabric_commands(self):
+        if self._cloth_reset_requested:
+            self._reset_cloth()
+            return
         cloth=getattr(host.lrbo.SCENE,'fabric_cloth',None)
         if cloth is not None:
             try:cloth.poll(float(self.world.current_time))
@@ -356,7 +405,7 @@ class FabricDetector(PaperDetector):
                 self._show_image(host.RGB_WINDOW_NAME, cv2.cvtColor(overlay, cv2.COLOR_RGB2RGBA))
                 if os.environ.get("FABRIC_AUTOPREVIEW") == "1": self._preview_requested = True
                 count = len(self.fabric_vectors['corner'])
-                self._set_path_status(f'Vector geometry ready: {count} corners. Red=corner, yellow=outer edge, green=inner edge. Generate path when ready.')
+                self._set_path_status(f'Vector geometry ready: {count} corners. '+('Generate path to measure four-corner short/long sides.' if count==4 else 'Path planning requires exactly 4 corners; enable vision again.'))
                 print(f'Fabric model: {geometry["model"]}; threshold={geometry["threshold"]}', flush=True)
             except Exception as error:
                 self._set_path_status(f'Fabric inference rejected: {error}')
@@ -451,7 +500,7 @@ class FabricDetector(PaperDetector):
             edge_project=project
         candidates=short_edge_targets(self.fabric_geometry,self.captured_intrinsics,world_camera,
                                       table+.0005,self.captured_world_base[:2,3],projector=project,edge_projector=edge_project)
-        print(f'Observed boundary lengths (m): {candidates[0]["observed_edge_lengths_m"]}; shortest band only; long-edge fallback disabled',flush=True)
+        print(f'Four-corner side lengths (m): {candidates[0]["observed_edge_lengths_m"]}; shortest band only; long-edge fallback disabled',flush=True)
         _,axis,roll,_=model.closed_tip(scene.ROBOTIQ_JOINT_MULTIPLIERS)
         errors=[]
         for candidate_index,candidate in enumerate(candidates):
@@ -488,14 +537,18 @@ class FabricDetector(PaperDetector):
                                        clearance_m=fold_clearance,surface=surface,stop_angle_deg=120.,tool_z_twist_deg=twist,lift_height_m=.02)
                 plan['inset_edge_world']=plan['fold_axis'].copy()
                 plan.update(world_base=self.captured_world_base.copy(),paper_pose=self.captured_cube_world.copy())
+                if os.environ.get('FABRIC_PLAN_DIAGNOSTICS_DIR'):
+                    folder=Path(os.environ['FABRIC_PLAN_DIAGNOSTICS_DIR']);folder.mkdir(parents=True,exist_ok=True)
+                    import pickle
+                    with (folder/f'candidate_{candidate_index}.pkl').open('wb') as stream:pickle.dump(plan,stream)
                 checker=PaperExecutor(scene,self.stage,self.robot,self.world,self.robot_base_path,self.tool_path,model,host,self._set_path_status)
                 checker.preflight(plan)
                 plan['short_edge_length_m']=candidate['length_m']
-                plan['edge_fit_rms_m']=candidate['edge_fit_rms_m']
+                plan['edge_method']=candidate['edge_method']
                 plan['selected_edge_polyline_world']=candidate['world_polyline'].copy()
                 plan['target_source']=candidate['target_source']
                 self.target_pixels=candidate['pixels']
-                print(f'BOUNDARY EDGE selected: {candidate["length_m"]:.4f}m; source={candidate["target_source"]}; length_rank={candidate["length_rank"]}; candidate={candidate_index}; inward={direction.tolist()}; insertion={plan["insertion_m"]*1000:.1f} mm; along edge={plan["along_edge_offset_m"]*1000:.1f} mm; line-fit RMS={plan["edge_fit_rms_m"]*1000:.2f} mm; lift={plan["lift_height_m"]*1000:.0f} mm; local tool Z twist={plan["fold_tool_z_twist_deg"][-1]:.2f} deg; resting-cloth gap gate disabled',flush=True)
+                print(f'BOUNDARY EDGE selected: {candidate["length_m"]:.4f}m; source={candidate["target_source"]}; length_rank={candidate["length_rank"]}; candidate={candidate_index}; inward={direction.tolist()}; insertion={plan["insertion_m"]*1000:.1f} mm; along edge={plan["along_edge_offset_m"]*1000:.1f} mm; edge method={plan["edge_method"]}; lift={plan["lift_height_m"]*1000:.0f} mm; local tool Z twist={plan["fold_tool_z_twist_deg"][-1]:.2f} deg; resting-cloth gap gate disabled',flush=True)
                 return plan
             except ValueError as error:
                 errors.append(f'short-edge corner {candidate_index}: {error}')
@@ -514,13 +567,14 @@ def spawn_fabric_proxy(world, stage):
         light = UsdLux.DomeLight.Define(stage, '/FabricHeadlessLight')
         light.CreateIntensityAttr(1000.)
     rng = np.random.default_rng()
-    yaw = np.radians(float(os.environ['FABRIC_TEST_YAW_DEG'])) if 'FABRIC_TEST_YAW_DEG' in os.environ else rng.uniform(-np.pi, np.pi)
-    size = np.array([.50, .25, .0005])
-    rotation = np.array([[np.cos(yaw), -np.sin(yaw)], [np.sin(yaw), np.cos(yaw)]])
-    extent = np.abs(rotation) @ (size[:2]/2)
-    available = np.minimum(np.array([scene.TABLE_WIDTH, scene.TABLE_DEPTH])/2-extent-.04, [.08,.04])
-    if np.any(available <= 0): raise ValueError('Fabric and slide margin do not fit table')
-    xy = scene.WORKSPACE_CENTER[:2]+rng.uniform(-available, available)
+    from cloth_spawn import sample_cloth_pose
+    size = np.array([.50, .25, .0002])
+    xy,yaw=sample_cloth_pose(scene.WORKSPACE_CENTER,[scene.TABLE_WIDTH,scene.TABLE_DEPTH],size,rng)
+    if 'FABRIC_TEST_YAW_DEG' in os.environ:
+        yaw=np.radians(float(os.environ['FABRIC_TEST_YAW_DEG']))
+    rotation=np.array([[np.cos(yaw),-np.sin(yaw)],[np.sin(yaw),np.cos(yaw)]])
+    available=np.minimum(np.array([scene.TABLE_WIDTH,scene.TABLE_DEPTH])/2-np.abs(rotation)@(size[:2]/2)-.04,[.08,.04])
+    xy=np.clip(xy,scene.WORKSPACE_CENTER[:2]-available,scene.WORKSPACE_CENTER[:2]+available)
     if os.environ.get('FABRIC_TEST_CENTER_XY'):
         xy=np.fromstring(os.environ['FABRIC_TEST_CENTER_XY'],sep=',')
         if xy.shape!=(2,) or np.any(abs(xy-scene.WORKSPACE_CENTER[:2])>available):

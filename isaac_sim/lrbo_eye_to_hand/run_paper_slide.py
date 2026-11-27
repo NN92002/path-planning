@@ -18,21 +18,41 @@ class PaperExecutor(SlowEdgeExecutor):
             raise ValueError('Joint limit violation')
         names=list(self.scene.ROBOTIQ_JOINT_MULTIPLIERS)
         table=self.scene.TABLE_HEIGHT+self.scene.TABLE_THICKNESS
+        surface=getattr(self.scene,'fabric_surface',None)
+        ceiling=surface.upper_height if surface is not None else table
+        if getattr(self,'_bounds_geometry',None) is not geometry:
+            self._bounds_geometry=geometry;self._collision_bounds={}
+            from itertools import product
+            for link,vertices in geometry:
+                self._collision_bounds[link]=np.array(list(product(*zip(vertices.min(axis=0),vertices.max(axis=0)))))
+        half=np.array([self.scene.TABLE_WIDTH,self.scene.TABLE_DEPTH])/2
+        centre=self.scene.WORKSPACE_CENTER[:2]
         for blend in ((1.,) if np.array_equal(previous,target) else (.25,.5,.75,1.)):
             sample=previous+blend*(target-previous)
             values=dict(zip(self.solver.get_joint_names(),sample[:count]))
             values.update(zip(names,sample[count:]))
             for link,vertices in geometry:
                 if link in ('world','base','base_link','base_link_inertia'):continue
-                points=transform_points(plan['world_base']@self.model.pose(link,values),vertices)
-                on_table=np.all(abs(points[:,:2]-self.scene.WORKSPACE_CENTER[:2])<=np.array([self.scene.TABLE_WIDTH,self.scene.TABLE_DEPTH])/2,axis=1)
                 contact_link=link==plan['pad'] or (contact_tolerance>.001 and link in PAD_FRAMES)
                 contact_link=contact_link or (compliant_gripper and link.startswith('robotiq_'))
-                tolerance=contact_tolerance if contact_link else 0.
-                surface=getattr(self.scene,'fabric_surface',None)
-                heights=surface.height_xy(points[:,:2]) if surface is not None else table
-                if np.any(on_table & (points[:,2]<heights-tolerance)):
-                    raise ValueError(f'{link} penetrates table')
+                # IK/USD roundoff near a fitted contact plane must not be
+                # mistaken for a physical collision. Keep a 50 micrometre
+                # numeric allowance, far below the existing contact tolerance.
+                tolerance=contact_tolerance if contact_link else .00005
+                pose=plan['world_base']@self.model.pose(link,values)
+                bounds=transform_points(pose,self._collision_bounds[link])
+                if bounds[:,2].min()>=ceiling-tolerance:continue
+                if np.any(bounds[:,:2].min(axis=0)>centre+half) or np.any(bounds[:,:2].max(axis=0)<centre-half):continue
+                points=transform_points(pose,vertices)
+                possible=np.all(abs(points[:,:2]-centre)<=half,axis=1)&(points[:,2]<ceiling-tolerance)
+                points=points[possible]
+                if len(points)==0:continue
+                heights=surface.height_xy(points[:,:2]) if surface is not None else np.full(len(points),table)
+                bad=np.flatnonzero(points[:,2]<heights-tolerance)
+                if len(bad):
+                    depth=heights-points[:,2];worst=bad[np.argmax(depth[bad])]
+                    raise ValueError(f'{link} penetrates table by {depth[worst]*1000:.3f} mm '
+                                     f'(allowed {tolerance*1000:.3f} mm) at {points[worst].round(5).tolist()}')
 
     def preflight(self,plan):
         if self.active: raise ValueError('Already moving')
@@ -70,7 +90,8 @@ class PaperExecutor(SlowEdgeExecutor):
                     n=max(2,int(np.ceil(max(abs(goal-q))/np.radians(3))))
                     for f in np.linspace(0,1,n+1)[1:]:
                         target=np.r_[q+f*(goal-q),np.zeros(len(ratios))]
-                        self._checked_target(samples[-1],target,plan,geometry,lower,upper)
+                        try:self._checked_target(samples[-1],target,plan,geometry,lower,upper)
+                        except ValueError as error:raise ValueError(f'joint approach sample {len(samples)}: {error}') from error
                         samples.append(target);phases.append('joint approach')
                     current=goal
                     poses=[(p,rotation,0.,'lower to slide') for p in linear_path(pre,plan['tcp'][0],.001)[1:]]
@@ -87,7 +108,8 @@ class PaperExecutor(SlowEdgeExecutor):
                         except ValueError as error:
                             raise ValueError(f'{phase} waypoint {index}: {error}') from error
                         target=np.r_[solution,angle*ratios]
-                        self._checked_target(samples[-1],target,plan,geometry,lower,upper)
+                        try:self._checked_target(samples[-1],target,plan,geometry,lower,upper)
+                        except ValueError as error:raise ValueError(f'{phase} waypoint {index}: {error}') from error
                         samples.append(target);phases.append(phase);current=solution
                     times=[0.];tcp_path=[]
                     last_tcp=self._matrix(self.tool_path)[:3,3]
@@ -107,6 +129,7 @@ class PaperExecutor(SlowEdgeExecutor):
                     return
                 except ValueError as error:
                     errors.append(f'height={height:.2f}, seed={seed_index}: {error}')
+                    print(f'Approach rejected: {errors[-1]}',flush=True)
         raise ValueError('No validated approach: '+' | '.join(errors))
 
     @staticmethod

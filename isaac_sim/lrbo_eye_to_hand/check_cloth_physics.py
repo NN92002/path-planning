@@ -54,6 +54,35 @@ try:
         recording.stop(world.current_time,'physics integration check complete')
         assert recording.frames>=100,'MP4 is missing frames'
         print(f'MP4 CHECK PASSED: {recording.frames} frames; {recording.path}',flush=True)
+    if os.environ.get('FABRIC_CHECK_RESET')=='1':
+        initial=cloth._initial_sim_points@cloth.rotation.T+cloth.center
+        for repeat in range(2):
+            cloth.reset()
+            error=float(np.linalg.norm(cloth.full_points-initial,axis=1).max())
+            assert error<.001,f'Cloth reset did not restore native geometry: {error}'
+            assert not cloth.ready,'Reset must invalidate settling readiness'
+            for step in range(961):
+                world.step(render=False)
+                if step%12==0:
+                    cloth.poll(world.current_time)
+                    if cloth.ready:break
+            assert cloth.ready,'Reset cloth did not settle again'
+            print(f'CLOTH RESET CHECK PASSED: repeat={repeat+1}; max initial-node error={error*1000:.3f} mm',flush=True)
+    if os.environ.get('FABRIC_CHECK_RESPAWN')=='1':
+        from cloth_spawn import regenerate_cloth
+        rng=np.random.default_rng(1234)
+        for repeat in range(2):
+            old_center=cloth.center.copy();old_seed=cloth.seed
+            cloth=regenerate_cloth(world,stage,cloth,[.45,0],[1.4,1.],rng)
+            assert np.linalg.norm(cloth.center[:2]-old_center[:2])>=.02
+            assert cloth.seed!=old_seed
+            for step in range(961):
+                world.step(render=False)
+                if step%12==0:
+                    cloth.poll(world.current_time)
+                    if cloth.ready:break
+            assert cloth.ready,'Newly generated cloth did not settle'
+            print(f'CLOTH RESPAWN CHECK PASSED: repeat={repeat+1}; new center={cloth.center.tolist()}',flush=True)
     points=cloth.snapshot()
     gap=points[:,2]-surface.height_xy(points[:,:2],bridge_gap=True)
     report=dict(seed=seed,ready=bool(ready_seen),ready_at_finish=bool(cloth.ready),corner_gaps_mm=cloth.corner_gaps_mm().tolist(),

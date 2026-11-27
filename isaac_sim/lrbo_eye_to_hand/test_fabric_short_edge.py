@@ -1,107 +1,73 @@
 import unittest
 import numpy as np
-from fabric_short_edge import short_edge_targets, inward_offset_segment,boundary_edges
+from fabric_short_edge import short_edge_targets, inward_offset_segment
 
 class ShortSideTests(unittest.TestCase):
-    def scene(self,corners):
-        pixels=np.array([[195,178],[445,178],[445,303],[195,303]],float)
-        geometry={'corner':corners,'outer edge':[np.linspace(a,b,100).tolist() for a,b in zip(pixels,np.roll(pixels,-1,axis=0))]}
-        k=np.array([[500.,0,320],[0,500,240],[0,0,1]])
+    def scene(self,corners=None):
+        points=np.array([[195,178],[445,178],[445,303],[195,303]],float)
+        geometry={'corner':points.tolist() if corners is None else corners,'outer edge':[]}
+        k=np.array([[500.,0,320],[0,500.,240],[0,0,1.]])
         camera=np.diag([1.,-1.,-1.,1.]);camera[2,3]=1.
         return geometry,k,camera
 
-    def test_any_number_of_corners_uses_observed_edges(self):
-        corners=[[195,178],[445,178],[445,303],[195,303],[320,240],[200,180]]
-        for count in [0,1,2,3,4,5,6]:
-            with self.subTest(count=count):
-                geometry,k,camera=self.scene(corners[:count])
-                targets=short_edge_targets(geometry,k,camera,0.,[0,0])
-                self.assertTrue(targets)
-                for t in targets:
-                    if t['length_rank']==0:self.assertAlmostEqual(t['length_m'],.25)
-                if count==0:self.assertTrue(all(t['target_source']=='edge_endpoint' for t in targets))
+    def test_four_corners_work_in_any_input_order(self):
+        from itertools import permutations
+        geometry,k,camera=self.scene();corners=np.asarray(geometry['corner'])
+        for order in permutations(range(4)):
+            geometry['corner']=corners[list(order)].tolist()
+            candidates=short_edge_targets(geometry,k,camera,0.,[0,0])
+            self.assertEqual(len(candidates),4)
+            self.assertEqual(len(set(c['edge_index'] for c in candidates)),2)
+            for c in candidates:
+                self.assertAlmostEqual(c['length_m'],.25)
+                self.assertEqual(c['target_source'],'predicted_corner')
+                self.assertEqual(c['edge_method'],'four_corners')
+                self.assertEqual(c['length_rank'],0)
+                self.assertEqual(c['world_polyline'].shape,(2,3))
 
-    def test_single_edge_can_use_inner_edge_to_establish_interior(self):
-        geometry,k,camera=self.scene([])
-        geometry.update(corner=[[100,100]],**{'outer edge':[[[100,100],[200,100]]],
-                                             'inner edge':[[[120,120],[180,120]]]})
-        targets=short_edge_targets(geometry,k,camera,0.,[0,0])
-        self.assertEqual(len(targets),1)
-        self.assertAlmostEqual(targets[0]['length_m'],.2)
-        self.assertGreater(targets[0]['pixels'][2,1],targets[0]['pixels'][0,1])
+    def test_incomplete_or_extra_corners_require_redetection(self):
+        for count in [0,1,2,3,5,6]:
+            geometry,k,camera=self.scene([[i,i] for i in range(count)])
+            with self.assertRaisesRegex(ValueError,'exactly 4'):
+                short_edge_targets(geometry,k,camera,0.,[0,0])
 
-    def test_length_follows_curved_boundary_not_corner_chord(self):
-        geometry,k,camera=self.scene([[195,178],[445,178],[445,303],[195,303]])
-        y=np.linspace(178,303,100);x=195+15*np.sin(np.linspace(0,np.pi,100))
-        geometry['outer edge'][3]=np.c_[x,y].tolist()
-        targets=short_edge_targets(geometry,k,camera,0.,[0,0])
-        curved=[t for t in targets if t['length_rank']==0 and t['length_m']>.251]
-        self.assertTrue(curved)
-        for t in curved:
-            self.assertGreater(t['length_m'],np.linalg.norm(t['world_edge'][1]-t['world_edge'][0]))
-            self.assertGreater(len(t['world_polyline']),2)
+    def test_outer_boundary_fragment_or_curve_does_not_change_side_lengths(self):
+        geometry,k,camera=self.scene()
+        expected=short_edge_targets(geometry,k,camera,0.,[0,0])
+        geometry['outer edge']=[[[0,0],[600,0],[600,400],[0,400],[0,0]]]
+        actual=short_edge_targets(geometry,k,camera,0.,[0,0])
+        for a,b in zip(expected,actual):
+            self.assertEqual(a['length_m'],b['length_m'])
+            np.testing.assert_allclose(a['world_edge'],b['world_edge'])
 
-    def test_closed_boundary_with_no_predicted_corners(self):
-        pixels=np.array([[195,178],[445,178],[445,303],[195,303],[195,178]],float)
-        geometry,k,camera=self.scene([])
-        geometry['outer edge']=[pixels.tolist()]
-        targets=short_edge_targets(geometry,k,camera,0.,[0,0])
-        self.assertEqual(len(targets),4)
-        self.assertTrue(all(t['length_rank']==0 for t in targets))
-        self.assertTrue(all(abs(t['length_m']-.25)<1e-9 for t in targets if t['length_rank']==0))
+    def test_short_sides_use_metric_depth_not_image_length(self):
+        pixels=np.array([[100,100],[220,100],[220,280],[100,280]],float)
+        world=np.array([[0,0,0],[.5,0,0],[.5,.25,0],[0,.25,0]])
+        def project(points):
+            return np.array([world[np.linalg.norm(pixels-p,axis=1).argmin()] for p in points])
+        candidates=short_edge_targets({'corner':pixels.tolist()},np.eye(3),np.eye(4),0.,[0,0],edge_projector=project)
+        self.assertEqual(len(candidates),4)
+        for c in candidates:
+            self.assertAlmostEqual(c['length_m'],.25)
+            self.assertAlmostEqual(abs(c['pixels'][1,0]-c['pixels'][0,0]),0.)
 
-    def test_collinear_fragments_are_measured_as_one_edge(self):
-        geometry,k,camera=self.scene([])
-        geometry['outer edge'][1]=[[445,178],[445,230]]
-        geometry['outer edge'].append([[445,230],[445,303]])
-        targets=short_edge_targets(geometry,k,camera,0.,[0,0])
-        self.assertTrue(all(abs(t['length_m']-.25)<1e-9 for t in targets if t['length_rank']==0))
+    def test_ambiguous_square_or_invalid_quad_is_rejected(self):
+        for corners in [[[0,0],[100,0],[100,100],[0,100]],
+                        [[0,0],[200,0],[20,20],[0,100]],
+                        [[0,0],[0,0],[200,100],[0,100]]]:
+            geometry,k,camera=self.scene(corners)
+            with self.assertRaises(ValueError):short_edge_targets(geometry,k,camera,0.,[0,0])
 
-    def test_metric_short_side_normal(self):
-        pixels=np.array([[195,178],[445,178],[445,303],[195,303]],float)
-        geometry={'corner':pixels.tolist(),'outer edge':[np.linspace(a,b,100).tolist() for a,b in zip(pixels,np.roll(pixels,-1,axis=0))]}
-        k=np.array([[500.,0,320],[0,500,240],[0,0,1]])
-        camera=np.diag([1.,-1.,-1.,1.]);camera[2,3]=1.
-        targets=short_edge_targets(geometry,k,camera,0.,[0,0])
-        self.assertEqual(len(targets),4)
-        for target in targets:
-            if target['length_rank']!=0:continue
-            self.assertAlmostEqual(target['length_m'],.25)
-            p=target['pixels'];edge=p[1]-p[0];normal=p[2]-p[0]
-            self.assertAlmostEqual(edge@normal,0.)
-            self.assertAlmostEqual(edge[0],0.)
-
-    def test_inward_offset_is_metric_parallel(self):
-        edge=np.array([[.2,.1,.03],[.35,.3,.03]])
-        tangent=edge[1]-edge[0]
-        inward=np.cross([0,0,1],tangent);inward/=np.linalg.norm(inward)
-        inset=inward_offset_segment(edge,inward,.03)
-        np.testing.assert_allclose(inset-edge,np.tile(.03*inward,(2,1)),atol=1e-12)
-        np.testing.assert_allclose(inset[1]-inset[0],tangent,atol=1e-12)
-        self.assertAlmostEqual(np.linalg.norm(inset[0]-edge[0]),.03)
-
-    def test_rounded_contour_seam_does_not_hide_a_side(self):
-        outline=[[87,236],[107,199],[132,138],[141,107],[145,104],[184,114],[354,134],
-                 [412,143],[478,147],[480,151],[469,297],[386,290],[151,254],[87,239],[87,236]]
-        geometry={'corner':[],'outer edge':[outline]}
-        self.assertEqual(len(boundary_edges(geometry)),4)
-        geometry,k,camera=self.scene([]);geometry['outer edge']=[outline]
-        self.assertEqual(len(short_edge_targets(geometry,k,camera,0.,[0,0])),4)
-
-    def test_reference_fit_uses_edge_interior_despite_endpoint_noise(self):
-        from fabric_short_edge import fit_boundary_line
-        y=np.linspace(0,.25,101);x=np.zeros_like(y);x[0]=.01;x[-1]=-.01
-        edge,rms=fit_boundary_line(np.c_[x,y,np.full_like(y,.03)])
-        tangent=edge[1]-edge[0];tangent/=np.linalg.norm(tangent)
-        self.assertGreater(abs(tangent[1]),np.cos(np.radians(.5)))
-        inward=np.array([1.,0.,0.]);inset=inward_offset_segment(edge,inward,.03)
-        np.testing.assert_allclose(inset[1]-inset[0],edge[1]-edge[0],atol=1e-12)
-        self.assertGreater(rms,0.)
-
-    def test_missing_boundary_rejected(self):
-        with self.assertRaises(ValueError):short_edge_targets({'corner':[[1,1]],'outer edge':[]},np.eye(3),np.eye(4),0,[0,0])
-
-if __name__=='__main__':unittest.main()
+    def test_short_side_normal_and_inset_reference_are_perpendicular_parallel(self):
+        geometry,k,camera=self.scene()
+        for c in short_edge_targets(geometry,k,camera,0.,[0,0]):
+            p=c['pixels'];self.assertAlmostEqual((p[1]-p[0])@(p[2]-p[0]),0.)
+            edge=c['world_edge'];tangent=edge[1]-edge[0]
+            inward=np.cross([0,0,1],tangent);inward/=np.linalg.norm(inward)
+            inset=inward_offset_segment(edge,inward,.03)
+            np.testing.assert_allclose(inset-edge,np.tile(.03*inward,(2,1)),atol=1e-12)
+            np.testing.assert_allclose(inset[1]-inset[0],tangent,atol=1e-12)
+            self.assertAlmostEqual(np.linalg.norm(tangent),c['length_m'])
 
 
 class CornerTwistTests(unittest.TestCase):

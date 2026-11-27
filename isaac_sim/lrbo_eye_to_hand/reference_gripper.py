@@ -1,4 +1,5 @@
 """Robotiq finger settings matching ur5e_camera_ws/uneven_surface."""
+PAD_MATERIAL_NAME='TPU 95A'
 GRIPPER_STIFFNESS=3500.
 GRIPPER_DAMPING=160.
 _RIGHT_BINDINGS={}
@@ -22,6 +23,12 @@ def install_pad_material(stage):
     for prim in stage.Traverse():
         if prim.GetName() not in names:continue
         found.add(prim.GetName())
+        # Material identity supplied by the user. Contact coefficients remain
+        # simulation tuning, not values inferred from Shore A hardness.
+        prim.SetCustomDataByKey('padMaterial',PAD_MATERIAL_NAME)
+        prim.SetCustomDataByKey('padHardnessScale','Shore A')
+        prim.SetCustomDataByKey('padHardness',95)
+        prim.SetCustomDataByKey('padSimulationModel','rigid SDF; uncalibrated friction approximation')
         PhysxSchema.PhysxContactReportAPI.Apply(prim).CreateThresholdAttr(0.)
         shapes=[p for p in Usd.PrimRange(prim) if p.HasAPI(UsdPhysics.CollisionAPI)]
         if len(shapes)!=1:raise ValueError(f'Expected one contact-pad collider: {prim.GetName()}')
