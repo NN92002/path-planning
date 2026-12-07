@@ -846,15 +846,25 @@ def main():
     original_joint_commands = scene.process_joint_commands
     original_gripper_commands = scene.process_gripper_commands
 
+    def automated_motion_active():
+        detector = CURRENT_DETECTOR
+        if detector is None:
+            return False
+        trace = getattr(detector, 'so101_trace', None)
+        handoff = getattr(detector, 'so101_handoff', None)
+        return ((detector.executor is not None and detector.executor.active)
+                or (handoff is not None and handoff.active)
+                or (trace is not None and trace.active))
+
     def guarded_joint_commands(robot, indices):
-        if CURRENT_DETECTOR is not None and CURRENT_DETECTOR.executor is not None and CURRENT_DETECTOR.executor.active:
+        if automated_motion_active():
             while not scene.JOINT_COMMAND_QUEUE.empty():
                 scene.JOINT_COMMAND_QUEUE.get_nowait()
         else:
             original_joint_commands(robot, indices)
 
     def guarded_gripper_commands(robot, indices, multipliers):
-        if CURRENT_DETECTOR is not None and CURRENT_DETECTOR.executor is not None and CURRENT_DETECTOR.executor.active:
+        if automated_motion_active():
             while not scene.GRIPPER_COMMAND_QUEUE.empty():
                 scene.GRIPPER_COMMAND_QUEUE.get_nowait()
         else:

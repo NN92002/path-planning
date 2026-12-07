@@ -153,7 +153,7 @@ def fit_contact_plan(plan,model,ratios,surface):
 
 def create_cloth_proxy(world,stage,scene,xy,yaw,size,surface):
     import os
-    if os.environ.get('FABRIC_DEFORMABLE','1')!='0':
+    if os.environ.get('FABRIC_DEFORMABLE') == '1':
         if os.environ.get('FABRIC_CLOTH_MODEL','surface')=='volume':
             from volume_cloth import VolumeCloth as PhysicalCloth
         else:
@@ -163,8 +163,8 @@ def create_cloth_proxy(world,stage,scene,xy,yaw,size,surface):
         return scene.fabric_cloth
     from pxr import Gf,UsdGeom,Vt
     from isaacsim.core.prims import SingleXFormPrim
-    root=SingleXFormPrim('/GreenCube',name='fabric_proxy',position=np.r_[xy,surface.nominal_z],
-                        orientation=np.array([np.cos(yaw/2),0.,0.,np.sin(yaw/2)]))
+    position = np.r_[xy, surface.nominal_z]
+    orientation = np.array([np.cos(yaw/2), 0., 0., np.sin(yaw/2)])
     nx,ny=np.maximum(2,np.ceil(np.asarray(size[:2])/.0025).astype(int)+1)
     x,y=np.meshgrid(np.linspace(-size[0]/2,size[0]/2,nx),np.linspace(-size[1]/2,size[1]/2,ny),indexing='ij')
     local=np.c_[x.ravel(),y.ravel()]
@@ -175,11 +175,18 @@ def create_cloth_proxy(world,stage,scene,xy,yaw,size,surface):
     vertices=np.c_[local,z].astype(np.float32)
     ids=np.arange(len(vertices)).reshape((nx,ny));a,b,c,d=(v.ravel() for v in (ids[:-1,:-1],ids[1:,:-1],ids[1:,1:],ids[:-1,1:]))
     faces=np.r_[np.c_[a,b,c],np.c_[a,c,d]].astype(np.int32)
+    UsdGeom.Xform.Define(stage, '/GreenCube')
     mesh=UsdGeom.Mesh.Define(stage,'/GreenCube/Cloth')
     mesh.CreateSubdivisionSchemeAttr('none');mesh.CreateDoubleSidedAttr(True)
-    mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(vertices))
-    mesh.CreateFaceVertexCountsAttr(Vt.IntArray.FromNumpy(np.full(len(faces),3,np.int32)))
-    mesh.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(faces.ravel()))
+    mesh.CreatePointsAttr().Set(Vt.Vec3fArray.FromNumpy(vertices))
+    mesh.CreateFaceVertexCountsAttr().Set(Vt.IntArray.FromNumpy(np.full(len(faces),3,np.int32)))
+    mesh.CreateFaceVertexIndicesAttr().Set(Vt.IntArray.FromNumpy(faces.ravel()))
     mesh.CreateDisplayColorAttr([Gf.Vec3f(1.,1.,1.)])
-    world.scene.add(root)
+    root = world.scene.get_object('fabric_proxy')
+    if root is None:
+        root = world.scene.add(SingleXFormPrim('/GreenCube', name='fabric_proxy',
+                                              position=position, orientation=orientation))
+    else:
+        root.set_world_pose(position=position, orientation=orientation)
+        root.set_default_state(position=position, orientation=orientation)
     return root

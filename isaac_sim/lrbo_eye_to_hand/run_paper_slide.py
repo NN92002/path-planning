@@ -125,6 +125,13 @@ class PaperExecutor(SlowEdgeExecutor):
                         times.append(times[-1]+duration);tcp_path.append(tcp);last_tcp=tcp
                     self.samples=np.array(samples);self.times=np.array(times);self.phases=phases
                     plan['approach_tcp']=np.array(tcp_path[:n])
+                    if getattr(self.scene, 'so101_contact_config', None) is not None and 'fold_tcp' in plan:
+                        from so101_fold_handoff import check_fold_with_parked_so101
+
+                        names = (*self.solver.get_joint_names(), *self.scene.ROBOTIQ_JOINT_MULTIPLIERS)
+                        clearance = check_fold_with_parked_so101(self.scene, self.stage, self.model, geometry,
+                                                                plan['world_base'], names, self.samples)
+                        print(f'UR5e planned fold clearance from parked SO-101: {clearance * 1000:.1f} mm', flush=True)
                     print(f'Preflight passed: height={height:.2f}m seed={seed_index}; {len(samples)} samples; '+('native point commands; drive default velocities' if self.point_control else f'{times[-1]:.1f}s'),flush=True)
                     return
                 except ValueError as error:
@@ -143,6 +150,7 @@ class PaperExecutor(SlowEdgeExecutor):
         return equivalents[np.arange(len(previous)),choice]
 
     def start(self,plan):
+        self.completed_plan = None
         self.preflight(plan)
         self._contact_min_error=np.inf
         self._contact_max_error=-np.inf
@@ -305,7 +313,10 @@ class PaperExecutor(SlowEdgeExecutor):
                         if self._cloth_hold_started is None:self._cloth_hold_started=now
                         if now-self._cloth_hold_started<.5:return
                     self.active = False
-                    if self.plan.get('other_side_hold'):
+                    self.completed_plan = self.plan
+                    if self.plan.get('axis_aimed_fold') and self.cloth_grasp is None:
+                        message=f'Completed fold motion over visual cloth. Arc={self.plan["fold_angle_deg"]:.2f} deg.'
+                    elif self.plan.get('other_side_hold'):
                         message=f'Completed; holding cloth on the other side of the reference axis. Arc={self.plan["fold_angle_deg"]:.2f} deg; no mirror placement.'
                     elif self.plan.get('axis_aimed_fold'):
                         message=f'Completed; holding before table contact. Arc={self.plan["fold_angle_deg"]:.2f} deg; planned gripper clearance={self.plan["fold_clearance_m"]*1000:.1f} mm.'

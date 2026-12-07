@@ -1,5 +1,6 @@
 """RGB-D fabric_perception adapter for Isaac UR5e sliding grasp."""
 import json
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import subprocess
@@ -18,6 +19,13 @@ from fabric_fold import append_axis_aimed_fold
 from calibration_comparison import load_calibration
 
 
+SO101_CLOTH_CENTER = (0.529, -0.0315317)
+SO101_CLOTH_YAW_DEG = 140.2
+SO101_SURFACE_SEED = 749128472
+SO101_FOLD_MOUNT_OFFSET = (.48, -.25)
+SO101_FOLD_PARK_PAN_RAD = -.55
+
+
 class FabricDetector(PaperDetector):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -32,10 +40,25 @@ class FabricDetector(PaperDetector):
         self.use_scene_pose = True
         self._autopreview_started = False
         self.motion_recording = None
+        self.high_res_review = False
         self._cloth_reset_requested = False
+        self.so101_trace = None
+        self.so101_handoff = None
+        self._so101_replay_requested = False
 
     def create_control_window(self):
-        ui = host.lrbo.SCENE.ui
+        scene = host.lrbo.SCENE
+        ui = scene.ui
+        if getattr(scene, 'so101_contact_config', None) is not None:
+            from so101_fold_handoff import SO101FoldHandoff
+
+            self.so101_handoff = SO101FoldHandoff(
+                scene, self.world, self.stage, self.robot_base_path, self._set_path_status,
+                host.lrbo.WORKSPACE_ROOT / 'isaac_sim/recordings/so101_telemetry')
+            if os.environ.get('ISAAC_HEADLESS') != '1':
+                from so101_monitor_ui import MonitorPanel
+
+                self.so101_monitor_panel = MonitorPanel(ui, self.so101_handoff.monitor)
         self._control_window = ui.Window("Fabric sliding grasp", width=650, height=550, position_x=20, position_y=100)
         with self._control_window.frame:
             with ui.VStack(spacing=8, height=0):
@@ -67,10 +90,14 @@ class FabricDetector(PaperDetector):
                 with ui.HStack(height=38, spacing=8):
                     ui.Button("1. Enable vision", clicked_fn=self.request_detection)
                     ui.Button("2. Generate path", clicked_fn=self.request_preview)
-                    ui.Button("3. Execute motion", clicked_fn=self.request_execution)
+                    execute_label = ("3. Fold → SO-101 trace" if getattr(host.lrbo.SCENE, 'so101', None)
+                                     is not None else "3. Execute motion")
+                    ui.Button(execute_label, clicked_fn=self.request_execution)
                 self.force_status=ui.Label("Wrist force: idle | contact gate > 1 N | band 1-2 N | target 1.5 N",height=30,word_wrap=True)
                 with ui.HStack(height=32,spacing=8):
                     self._cloth_reset_button=ui.Button("New cloth / Reset",clicked_fn=self.request_cloth_reset)
+                    if getattr(host.lrbo.SCENE, 'so101', None) is not None:
+                        ui.Button("Replay saved SO-101", clicked_fn=self.request_so101_replay)
                     ui.Button("STOP",clicked_fn=self.request_stop)
                 self._path_status = ui.Label("Select saved calibration, then Enable vision.", height=70, word_wrap=True)
         self.load_folder()
@@ -85,7 +112,53 @@ class FabricDetector(PaperDetector):
         window.position_y = 100
 
     def busy(self):
-        return self.worker is not None or (self.executor is not None and self.executor.active)
+        return (self.worker is not None or (self.executor is not None and self.executor.active)
+                or self._so101_replay_requested
+                or (self.so101_handoff is not None and self.so101_handoff.active)
+                or (self.so101_trace is not None and self.so101_trace.active))
+
+    @property
+    def so101_route_path(self):
+        return host.lrbo.WORKSPACE_ROOT / 'isaac_sim/recordings/so101_route.json'
+
+    def request_so101_replay(self):
+        if self.busy() or self._execute_requested or self._preview_requested or self._cloth_reset_requested:
+            self._set_path_status('Wait for the current operation before replaying SO-101')
+            return
+        self._so101_replay_requested = True
+
+    def replay_so101(self):
+        from edge_tip_path import URDFModel
+        from so101_fold_handoff import FOLD_REFINEMENT_MARGIN
+        from so101_trace import UR5eObstacle
+
+        scene = host.lrbo.SCENE
+        if not self.world.is_playing():
+            raise ValueError('Resume simulation before replay')
+        if not self.so101_route_path.is_file():
+            raise ValueError('No saved SO-101 route is available')
+        model = URDFModel(scene.SOURCE_URDF)
+        obstacle = UR5eObstacle(self.robot, model,
+                                lambda: scene.get_prim_world_matrix(self.stage, self.robot_base_path),
+                                model.collision_vertices(), tool_contact=True, refine_margin=FOLD_REFINEMENT_MARGIN)
+        self.so101_trace = self.so101_handoff.make_trace()
+        self.so101_handoff.monitor.phase = 'resumed_tabletop_trace'
+        self.so101_handoff.monitor.trace_planner = self.so101_trace.planner
+        self.so101_trace.replay(self.so101_route_path, obstacle)
+
+    def start_so101_after_fold(self):
+        if self.so101_handoff is None or self.executor is None:
+            return
+        completed = getattr(self.executor, 'completed_plan', None)
+        if completed is None:
+            return
+        self.executor.completed_plan = None
+        if completed is not self.path_plan or 'fold_tcp' not in completed:
+            return
+        try:
+            self.so101_handoff.start(completed['inset_edge_world'], self.executor, self.so101_route_path)
+        except (ValueError, RuntimeError, OSError) as error:
+            self._set_path_status(f'UR5e fold complete; SO-101 trace rejected: {error}')
 
     def browse_folder(self):
         from omni.kit.window.filepicker import FilePickerDialog
@@ -218,9 +291,6 @@ class FabricDetector(PaperDetector):
             self._set_path_status('Resume simulation before resetting cloth')
             return
         cloth=getattr(host.lrbo.SCENE,'fabric_cloth',None)
-        if cloth is None:
-            self._set_path_status('No physical cloth available to reset')
-            return
         if self.executor is not None:self.executor.close();self.executor=None
         self.clear_detection()
         self.inference_model=None;self.fabric_vectors=None
@@ -231,13 +301,21 @@ class FabricDetector(PaperDetector):
         resume=getattr(self.camera,'resume',None)
         if resume is not None:resume()
         try:
-            from cloth_spawn import regenerate_cloth
             scene=host.lrbo.SCENE
-            scene.fabric_cloth=regenerate_cloth(self.world,self.stage,cloth,scene.WORKSPACE_CENTER,
-                                                [scene.TABLE_WIDTH,scene.TABLE_DEPTH])
-            self._set_path_status('New cloth generated at random position/angle; wait to settle, then Enable vision and Generate path again')
+            if cloth is None:
+                spawn_fabric_proxy(self.world, self.stage, reset=True)
+                self._set_path_status('Visual cloth reset. Enable vision and generate a new path.')
+            else:
+                from cloth_spawn import regenerate_cloth
+                options = {}
+                if getattr(scene, 'so101', None) is not None:
+                    options['pose'] = cloth_pose(scene, np.asarray(cloth.shape.half_size) * 2, reset=True)
+                scene.fabric_cloth = regenerate_cloth(self.world, self.stage, cloth, scene.WORKSPACE_CENTER,
+                                                      [scene.TABLE_WIDTH, scene.TABLE_DEPTH], **options)
+                self._set_path_status('Cloth reset. Wait for it to settle, then enable vision and generate a new path.')
         except Exception as error:
-            cloth.last_error=str(error)
+            if cloth is not None:
+                cloth.last_error=str(error)
             self._set_path_status(f'Cloth reset failed: {error}')
 
     def request_detection(self):
@@ -269,6 +347,10 @@ class FabricDetector(PaperDetector):
             self._set_path_status("Model changed; enable vision and generate path again")
             return
         super().request_execution()
+        if self._execute_requested:
+            self.prepare_motion_recording()
+            if self.so101_handoff is not None:
+                self.so101_handoff.monitor.phase = 'ur5e_folding'
 
     def update_detection(self, rgba, show_window=True):
         if getattr(self,'camera_reads_suspended',False): return
@@ -334,6 +416,8 @@ class FabricDetector(PaperDetector):
     def close(self):
         if self.motion_recording is not None:
             self.motion_recording.stop(self.world.current_time, "application closed")
+        if self.so101_handoff is not None:
+            self.so101_handoff.close()
         if self.folder_picker is not None: self.folder_picker.hide()
         if self.worker is not None:
             self.worker.terminate()
@@ -345,35 +429,98 @@ class FabricDetector(PaperDetector):
         if self.worker_directory is not None: self.worker_directory.cleanup()
         super().close()
 
+    def prepare_motion_recording(self):
+        if self.motion_recording is not None:
+            return
+        try:
+            from motion_recording import MotionRecording
+
+            size = (640, 480)
+            self.high_res_review = self.so101_handoff is not None and os.environ.get('FABRIC_HIGH_RES_REVIEW') == '1'
+            if self.high_res_review:
+                self.motion_recording = MotionRecording.high_resolution_review(
+                    self.camera, self.stage, host.lrbo.WORKSPACE_ROOT, host.lrbo.SCENE)
+                return
+            if self.so101_handoff is not None:
+                from so101_video_overlay import CONTACT_FRAME_SIZE
+
+                size = CONTACT_FRAME_SIZE
+            self.motion_recording = MotionRecording(self.camera, self.stage, host.lrbo.WORKSPACE_ROOT,
+                                                    wide_view=self.so101_handoff is not None, frame_size=size)
+        except Exception as error:
+            self.motion_recording = None
+            self._execute_requested = False
+            self._so101_replay_requested = False
+            self._set_path_status(f'Recording setup failed: {error}')
+
     def process_commands(self):
+        handoff = self.so101_handoff
+        panel = getattr(self, 'so101_monitor_panel', None)
+        if panel is not None:
+            panel.update()
         button=getattr(self,'_cloth_reset_button',None)
         if button is not None:button.enabled=not (self.busy() or self._execute_requested or self._cloth_reset_requested)
-        # Prepare the separate review camera before starting any robot motion.
-        if self._execute_requested and self.motion_recording is None:
-            try:
-                from motion_recording import MotionRecording
-                self.motion_recording=MotionRecording(self.camera,self.stage,host.lrbo.WORKSPACE_ROOT)
-            except Exception as error:
-                self._execute_requested=False
-                self._set_path_status(f'Recording setup failed: {error}')
+        if self._so101_replay_requested:
+            self.prepare_motion_recording()
         try:
             self._process_fabric_commands()
         finally:
             recording=self.motion_recording
             if recording is not None:
-                active=self.executor is not None and self.executor.active
+                active=((self.executor is not None and self.executor.active)
+                        or (handoff is not None and handoff.active)
+                        or (self.so101_trace is not None and self.so101_trace.active))
                 try:
-                    if active and recording.writer is None:recording.start(self.world.current_time)
+                    if active and recording.writer is None:
+                        if handoff is not None:
+                            handoff.monitor.start_recording()
+                        recording.start(self.world.current_time)
                     if recording.writer is not None:
-                        recording.tick(self.world.current_time)
-                        if not active:recording.stop(self.world.current_time,self._path_status.text)
+                        overlay = self.so101_recording_overlay if handoff is not None and not self.high_res_review else None
+                        recording.tick(self.world.current_time, overlay=overlay)
+                        if not active:
+                            recording.stop(self.world.current_time, self._path_status.text)
+                            if handoff is not None:
+                                handoff.monitor.stop_recording()
+                                if os.environ.get('ISAAC_HEADLESS') == '1' and os.environ.get('FABRIC_TEST_EXECUTE') == '1':
+                                    from omni.kit.app import get_app
+
+                                    get_app().post_quit()
                 except Exception as error:
-                    if active:self.executor.stop(f'Recording error: {error}')
+                    if self.executor is not None and self.executor.active:
+                        self.executor.stop(f'Recording error: {error}')
+                    if handoff is not None and handoff.active:
+                        handoff.stop(f'Recording error: {error}')
+                    if self.so101_trace is not None and self.so101_trace.active:
+                        self.so101_trace.stop(f'Recording error: {error}')
                     try:recording.stop(self.world.current_time,f'recording error: {error}')
                     except Exception:pass
                     self._set_path_status(f'Recording error: {error}')
 
+    def so101_recording_overlay(self, rgb, now):
+        from so101_video_overlay import draw_recording_dashboard
+
+        return draw_recording_dashboard(rgb, self.so101_handoff.monitor, now, tool_contact=True,
+                                        combined_approach=True, title='UR5e fabric fold | SO-101 tabletop trace')
+
     def _process_fabric_commands(self):
+        handoff = self.so101_handoff
+        if handoff is not None and handoff.active:
+            if self._stop_requested:
+                self._stop_requested = False
+                self._execute_requested = False
+                handoff.stop('SO-101 stopped by user')
+            else:
+                handoff.tick()
+            return
+        if self._so101_replay_requested:
+            self._so101_replay_requested = False
+            if not self._stop_requested:
+                try:
+                    self.replay_so101()
+                except (ValueError, RuntimeError, OSError, KeyError, TypeError) as error:
+                    self._set_path_status(f'SO-101 replay rejected: {error}')
+                return
         if self._cloth_reset_requested:
             self._reset_cloth()
             return
@@ -382,11 +529,21 @@ class FabricDetector(PaperDetector):
             try:cloth.poll(float(self.world.current_time))
             except Exception as error:
                 if self.executor is not None and self.executor.active:self.executor.stop(f'Cloth physics error: {error}')
+                if self.so101_trace is not None and self.so101_trace.active:
+                    self.so101_trace.stop(f'Cloth physics error: {error}')
                 self._execute_requested=False
                 if cloth.last_error!=str(error):
                     self._set_path_status(f'Cloth physics error: {error}')
                     cloth.last_error=str(error)
                 return
+        if self.so101_trace is not None and self.so101_trace.active:
+            if self._stop_requested:
+                self._stop_requested = False
+                self._execute_requested = False
+                self.so101_trace.stop('SO-101 stopped by user')
+            else:
+                self.so101_trace.tick()
+            return
         if os.environ.get('FABRIC_AUTOPREVIEW') == '1' and not self._autopreview_started and self.world is not None and self.world.current_time > 2.:
             self._autopreview_started = True
             self.request_detection()
@@ -414,9 +571,14 @@ class FabricDetector(PaperDetector):
                 self.worker_log.close(); self.worker_log = None
                 self.worker_directory.cleanup(); self.worker_directory = None
         super().process_commands()
+        self.start_so101_after_fold()
 
     def _invalidate_path(self):
         super()._invalidate_path()
+        if self.so101_handoff is not None and self.so101_handoff.active:
+            self.so101_handoff.stop('SO-101 stopped because the fabric path was invalidated')
+        if self.so101_trace is not None and self.so101_trace.active:
+            self.so101_trace.stop('SO-101 stopped because the fabric path was invalidated')
         if self.stage is not None:
             self.stage.RemovePrim('/PaperSlidePreview')
         if self.fabric_geometry is not None and self.rgb_frame is not None:
@@ -481,7 +643,9 @@ class FabricDetector(PaperDetector):
             curve.CreatePointsAttr([Gf.Vec3f(*map(float,p)) for p in points])
             curve.CreateWidthsAttr([.003]);curve.SetWidthsInterpolation('constant')
             curve.CreateDisplayColorAttr([Gf.Vec3f(1,1,0)])
-        self._set_path_status(f'IK VALIDATED PREVIEW: observed edge {plan["short_edge_length_m"]*100:.1f} cm; target={plan["target_source"]}; 35 degree approach; slide at 1-2 N; close then lift 20 mm; aim at axis; rotate across axis to 120 degrees with local tool Z twist {plan["fold_tool_z_twist_deg"][-1]:+.1f} degrees and HOLD. Execute motion to move.')
+        command = ('Fold → SO-101 trace' if getattr(host.lrbo.SCENE, 'so101', None) is not None
+                   else 'Execute motion')
+        self._set_path_status(f'IK VALIDATED PREVIEW: observed edge {plan["short_edge_length_m"]*100:.1f} cm; target={plan["target_source"]}; 35 degree approach; slide at 1-2 N; close then lift 20 mm; aim at axis; rotate across axis to 120 degrees with local tool Z twist {plan["fold_tool_z_twist_deg"][-1]:+.1f} degrees and HOLD. Select {command} to move.')
         if os.environ.get('FABRIC_TEST_EXECUTE') == '1': self.request_execution()
 
     def make_contact_plan(self, model, world_camera, table):
@@ -558,38 +722,104 @@ class FabricDetector(PaperDetector):
         raise ValueError('No feasible short-edge grasp (long-edge fallback disabled). '+' | '.join(errors))
 
 
-def spawn_fabric_proxy(world, stage):
-    from reference_gripper import install_pad_material
-    install_pad_material(stage)
-    scene = host.lrbo.SCENE
-    if os.environ.get('ISAAC_HEADLESS') == '1':
-        from pxr import UsdLux
-        light = UsdLux.DomeLight.Define(stage, '/FabricHeadlessLight')
-        light.CreateIntensityAttr(1000.)
-    rng = np.random.default_rng()
-    from cloth_spawn import sample_cloth_pose
-    size = np.array([.50, .25, .0002])
-    xy,yaw=sample_cloth_pose(scene.WORKSPACE_CENTER,[scene.TABLE_WIDTH,scene.TABLE_DEPTH],size,rng)
-    if 'FABRIC_TEST_YAW_DEG' in os.environ:
+FABRIC_CLOTH_SIZE = np.array([.50, .25, .0002])
+
+
+def cloth_pose(scene, size, *, reset=False):
+    fixed = getattr(scene, 'so101', None) is not None
+    if fixed:
+        xy = np.asarray(SO101_CLOTH_CENTER)
+        yaw = np.radians(SO101_CLOTH_YAW_DEG)
+    else:
+        from cloth_spawn import sample_cloth_pose
+        xy, yaw = sample_cloth_pose(scene.WORKSPACE_CENTER, [scene.TABLE_WIDTH, scene.TABLE_DEPTH],
+                                   size, np.random.default_rng())
+    allow_test_pose = fixed or not reset
+    if allow_test_pose and 'FABRIC_TEST_YAW_DEG' in os.environ:
         yaw=np.radians(float(os.environ['FABRIC_TEST_YAW_DEG']))
     rotation=np.array([[np.cos(yaw),-np.sin(yaw)],[np.sin(yaw),np.cos(yaw)]])
     available=np.minimum(np.array([scene.TABLE_WIDTH,scene.TABLE_DEPTH])/2-np.abs(rotation)@(size[:2]/2)-.04,[.08,.04])
     xy=np.clip(xy,scene.WORKSPACE_CENTER[:2]-available,scene.WORKSPACE_CENTER[:2]+available)
-    if os.environ.get('FABRIC_TEST_CENTER_XY'):
+    if allow_test_pose and os.environ.get('FABRIC_TEST_CENTER_XY'):
         xy=np.fromstring(os.environ['FABRIC_TEST_CENTER_XY'],sep=',')
         if xy.shape!=(2,) or np.any(abs(xy-scene.WORKSPACE_CENTER[:2])>available):
             raise ValueError('Test cloth center is outside allowed workspace')
+    return xy, yaw
+
+
+def spawn_fabric_proxy(world, stage, *, reset=False):
+    scene = host.lrbo.SCENE
+    if not reset:
+        from reference_gripper import install_pad_material
+        install_pad_material(stage)
+        if os.environ.get('ISAAC_HEADLESS') == '1':
+            from pxr import UsdLux
+            light = UsdLux.DomeLight.Define(stage, '/FabricHeadlessLight')
+            light.CreateIntensityAttr(1000.)
+    size = FABRIC_CLOTH_SIZE
+    xy, yaw = cloth_pose(scene, size, reset=reset)
     from workspace_surface import create_cloth_proxy
     proxy=create_cloth_proxy(world,stage,scene,xy,yaw,size,scene.fabric_surface)
-    print(f'White fabric: 0.50 x 0.25 m; center={xy.tolist()}; yaw={np.degrees(yaw):.1f}', flush=True)
+    mode = 'deformable' if getattr(scene, 'fabric_cloth', None) is not None else 'visual only'
+    print(f'White fabric ({mode}): 0.50 x 0.25 m; center={xy.tolist()}; yaw={np.degrees(yaw):.1f}', flush=True)
     return proxy
 
 
-def configure_fabric_scene(scene):
+def import_so101(scene, output_directory):
+    from so101_trace import URDF
+
+    urdf = URDF
+    config = scene.URDFImporterConfig(
+        urdf_path=str(urdf),
+        usd_path=output_directory,
+        fix_base=True,
+        robot_type='Manipulator',
+    )
+    usd_path = scene.URDFImporter(config).import_urdf()
+    if not usd_path:
+        raise RuntimeError(f'SO-101 USD conversion failed for {urdf}')
+    return usd_path
+
+
+def add_so101(scene, stage, usd_path, *, mount_offset=(.51, -.17)):
+    from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+    # Keep the mount on the side of the table, closer to the short-edge work area.
+    x, y = scene.WORKSPACE_CENTER[:2] + np.asarray(mount_offset)
+    # The upstream base mesh extends 2.4 mm below the URDF origin.
+    z = float(scene.fabric_surface.height_xy([x, y])) + 0.0024
+    mount = UsdGeom.Xform.Define(stage, '/World/SO101')
+    mount.AddTranslateOp().Set(Gf.Vec3d(float(x), float(y), z))
+    mount.AddRotateZOp().Set(180.0)
+    robot = stage.DefinePrim('/World/SO101/Robot')
+    robot.GetReferences().AddReference(usd_path)
+    robot.GetVariantSet('Physics').SetVariantSelection('physx')
+    prims = list(Usd.PrimRange(robot))
+    articulation = next((prim for prim in prims if prim.HasAPI(UsdPhysics.ArticulationRootAPI)), None)
+    if articulation is None:
+        raise RuntimeError(f'SO-101 articulation missing from {usd_path}')
+    joints = [prim for prim in prims if prim.IsA(UsdPhysics.RevoluteJoint)]
+    if len(joints) != 6:
+        raise RuntimeError(f'Expected six SO-101 joints, found {len(joints)} in {usd_path}')
+    for joint in joints:
+        drive = UsdPhysics.DriveAPI.Apply(joint, 'angular')
+        # USD angular drives use degrees. Keep the imported actuator force limits.
+        is_jaw = joint.GetName() == 'gripper'
+        drive.CreateStiffnessAttr((5.0 if is_jaw else 550.0) * np.pi / 180.0)
+        drive.CreateDampingAttr((0.35 if is_jaw else 12.0) * np.pi / 180.0)
+        drive.CreateTargetPositionAttr(0.0)
+        drive.CreateTypeAttr('force')
+    print(f'SO-101 mounted at {mount.GetPath()} ({x:.3f}, {y:.3f}, {z:.3f}) m', flush=True)
+    return str(articulation.GetPath())
+
+
+def configure_fabric_scene(scene, so101_output_directory=None, *, physics_hz=240, so101_handoff=False):
     if os.environ.get("ISAAC_HEADLESS") == "1": scene.create_d435_viewport = lambda: None
+    # Convert before the host opens the UR5e stage. The importer can use its own USD stage.
+    so101_usd = import_so101(scene, so101_output_directory) if so101_output_directory else None
     original_world=scene.World
     def force_tracking_world(*args,**kwargs):
-        kwargs.update(physics_dt=1./240.,rendering_dt=1./60.)
+        kwargs.update(physics_dt=1./physics_hz,rendering_dt=1./60.)
         params=dict(kwargs.get('sim_params') or {})
         params.update(enable_scene_query_support=True,use_gpu_pipeline=False)
         kwargs['sim_params']=params
@@ -610,9 +840,25 @@ def configure_fabric_scene(scene):
         scene.TABLE_HEIGHT+scene.TABLE_THICKNESS], dtype=np.float32)
     def create_uneven_workspace(world,stage):
         from workspace_surface import WorkspaceSurface
-        seed=int(os.environ['FABRIC_SURFACE_SEED']) if 'FABRIC_SURFACE_SEED' in os.environ else int(np.random.SeedSequence().generate_state(1)[0])
+        if 'FABRIC_SURFACE_SEED' in os.environ:
+            seed = int(os.environ['FABRIC_SURFACE_SEED'])
+        elif so101_usd:
+            seed = SO101_SURFACE_SEED
+        else:
+            seed = int(np.random.SeedSequence().generate_state(1)[0])
         scene.fabric_surface=WorkspaceSurface(seed,scene.WORKSPACE_CENTER[:2],scene.TABLE_HEIGHT+scene.TABLE_THICKNESS)
         metadata=scene.fabric_surface.install(stage)
+        if so101_usd:
+            from isaacsim.core.prims import Articulation
+
+            mount_offset = SO101_FOLD_MOUNT_OFFSET if so101_handoff else (.51, -.17)
+            root = add_so101(scene, stage, so101_usd, mount_offset=mount_offset)
+            scene.so101 = world.scene.add(Articulation(prim_paths_expr=root, name='so101'))
+            if so101_handoff:
+                from so101_fold_handoff import SO101FoldHandoff
+
+                scene.so101_contact_config = SO101FoldHandoff.contact_config(
+                    stage, scene.fabric_surface, scene.find_robot_root(stage))
         folder=host.lrbo.WORKSPACE_ROOT/'logs';folder.mkdir(exist_ok=True)
         (folder/f'fabric_surface_{seed}.json').write_text(json.dumps(metadata,indent=2))
         print(f'Uneven table: bending-gap seed={seed}; gap={scene.fabric_surface.source.gap*1000:.3f} mm; step={scene.fabric_surface.source.step*1000:.3f} mm; stiffness=18000 damping=120',flush=True)
@@ -631,6 +877,8 @@ def configure_fabric_scene(scene):
 
 # Native Isaac joint order: shoulder pan/lift, elbow, wrist 1/2/3.
 FABRIC_INITIAL_JOINTS_DEG = np.array([90., -90., 90., -90., -90., 0.])
+SO101_PARK_RAD = dict(shoulder_pan=0., shoulder_lift=-1.30, elbow_flex=1.30,
+                     wrist_flex=1.30, wrist_roll=0., gripper=0.)
 
 
 def install_fabric_initial_pose(scene):
@@ -652,6 +900,18 @@ def install_fabric_initial_pose(scene):
         robot.set_joint_positions(positions)
         robot.set_joint_velocities(np.zeros_like(positions))
         robot.get_articulation_controller().apply_action(scene.ArticulationAction(joint_positions=positions))
+        so101 = getattr(scene, 'so101', None)
+        if so101 is not None:
+            pose = SO101_PARK_RAD
+            if getattr(scene, 'so101_contact_config', None) is not None:
+                pose = SO101_PARK_RAD | {'shoulder_pan': SO101_FOLD_PARK_PAN_RAD}
+            park = np.array([[pose[name] for name in so101.dof_names]])
+            zero = np.zeros_like(park)
+            so101.set_joints_default_state(positions=park, velocities=zero)
+            so101.set_joint_positions(park)
+            so101.set_joint_velocities(zero)
+            so101.set_joint_position_targets(park)
+            print('SO-101 parked in a low folded pose before UR5e motion', flush=True)
         print(f'Fabric initial pose (Isaac native degrees): {FABRIC_INITIAL_JOINTS_DEG.tolist()}', flush=True)
         return result
 
@@ -661,10 +921,17 @@ def install_fabric_initial_pose(scene):
 
 if __name__ == '__main__':
     original_load_scene = host.lrbo._load_scene_module
-    host.lrbo._load_scene_module = lambda: configure_fabric_scene(original_load_scene())
     host.PATH_ARM_STIFFNESS = 100000.0
     host.PATH_ARM_DAMPING = 2000.0
     host._start_detection_control_gui = lambda _scene: {'refresh': lambda: None}
     host.CubeEdgeDetector = FabricDetector
     host.spawn_random_green_cube = spawn_fabric_proxy
-    host.main()
+    with ExitStack() as assets:
+        so101_output = None
+        if os.environ.get('FABRIC_SO101') == '1':
+            so101_output = assets.enter_context(tempfile.TemporaryDirectory(prefix='isaac-so101-'))
+            os.environ.setdefault('FABRIC_RECORDING_DIR', str(host.lrbo.WORKSPACE_ROOT / 'isaac_sim/recordings/so101_fold_motion'))
+        host.lrbo._load_scene_module = lambda: configure_fabric_scene(
+            original_load_scene(), so101_output, physics_hz=480 if so101_output else 240,
+            so101_handoff=so101_output is not None)
+        host.main()

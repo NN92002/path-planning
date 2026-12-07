@@ -19,12 +19,12 @@ def sample_cloth_pose(center,table_size,size,rng,previous_center=None,previous_y
     raise ValueError('Could not sample a different cloth pose within the workspace')
 
 
-def regenerate_cloth(world,stage,cloth,center,table_size,rng=None):
-    """Replace just the cloth actor with a new randomly placed, undeformed one."""
+def regenerate_cloth(world,stage,cloth,center,table_size,rng=None,*,pose=None):
+    """Replace just the cloth actor with a new undeformed one."""
     rng=np.random.default_rng() if rng is None else rng
     size=np.asarray(cloth.shape.half_size)*2
     old_yaw=float(np.arctan2(cloth.rotation[1,0],cloth.rotation[0,0]))
-    xy,yaw=sample_cloth_pose(center,table_size,size,rng,cloth.center,old_yaw)
+    xy,yaw = pose if pose is not None else sample_cloth_pose(center,table_size,size,rng,cloth.center,old_yaw)
     seed=int(rng.integers(0,2**32,dtype=np.uint32))
     root=stage.GetPrimAtPath('/GreenCube')
     root.SetActive(False)
